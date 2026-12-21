@@ -29,6 +29,7 @@ namespace {
 struct NetMsg {
     MsgType type;
     std::vector<uint8_t> payload;
+    std::chrono::steady_clock::time_point send_at{};
 };
 
 struct TurnBundle {
@@ -52,6 +53,7 @@ public:
     uint32_t step_ms = DEFAULT_STEP_MS;
     uint32_t input_delay = DEFAULT_INPUT_DELAY_TURNS;
     uint32_t auto_start_turn = 0; // optional automated test trigger (0 = disabled)
+    uint32_t sim_rtt_ms = 0;      // optional simulated WAN RTT (delays outbound TCP by sim_rtt_ms/2)
     bool     auto_launch_tac = true; // Client auto-launches tacgame when Host starts a battle
     std::string client_winpos;       // Optional GTMF_COOP_WINPOS for auto-launched tacgame
 
@@ -92,15 +94,25 @@ public:
     std::map<uint32_t, uint32_t> local_hashes;
     std::map<uint32_t, uint32_t> remote_hashes;
 
+    std::chrono::steady_clock::time_point next_peer_send_time() const {
+        if (sim_rtt_ms == 0) return std::chrono::steady_clock::time_point{};
+        return std::chrono::steady_clock::now() + std::chrono::milliseconds(sim_rtt_ms / 2);
+    }
+
+    void queue_peer_locked(NetMsg m) {
+        if (sim_rtt_ms > 0) m.send_at = next_peer_send_time();
+        peer_outbox.push_back(std::move(m));
+    }
+
     void queue_peer(MsgType t, const void* data, size_t len) {
-        NetMsg m{t, {}};
+        NetMsg m{t, {}, next_peer_send_time()};
         if (data && len) m.payload.assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + len);
         std::lock_guard<std::mutex> lk(mtx);
         peer_outbox.push_back(std::move(m));
     }
 
     void queue_pipe(MsgType t, const void* data, size_t len) {
-        NetMsg m{t, {}};
+        NetMsg m{t, {}, {}};
         if (data && len) m.payload.assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + len);
         std::lock_guard<std::mutex> lk(mtx);
         pipe_outbox.push_back(std::move(m));
@@ -137,8 +149,9 @@ public:
             si.cb = sizeof(si);
             PROCESS_INFORMATION pi{};
             char cmd[] = "\"starter_x64.exe\" root\\programs\\tacgame.progpack";
-            printf("[HANDOFF] Launching Client tactical battle: %s (slot=%d)\n", cmd, my_slot);
-            LOG_INFO("Client bridge auto-launching tacgame (slot=%d)", my_slot);
+            printf("[HANDOFF] Launching %s tactical battle: %s (slot=%d)\n",
+                   is_host ? "Host" : "Client", cmd, my_slot);
+            LOG_INFO("%s bridge launching tacgame (slot=%d)", is_host ? "Host" : "Client", my_slot);
             if (CreateProcessA(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
                 CloseHandle(pi.hThread);
                 CloseHandle(pi.hProcess);
@@ -244,7 +257,7 @@ public:
         NetMsg mp{MsgType::DeployReady, {flags}};
         pipe_outbox.push_back(mp);
         if (is_host) {
-            peer_outbox.push_back(mp);
+            queue_peer_locked(mp);
         }
     }
 
@@ -394,7 +407,7 @@ public:
                             b.client_prev_hash = prev_h;
                             b.client_events = evs;
                         }
-                        peer_outbox.push_back({MsgType::TurnInput, std::move(pkt)});
+                        queue_peer_locked({MsgType::TurnInput, std::move(pkt), {}});
                         try_commit_turns_locked();
 
                         if (is_host && !battle_started && auto_start_turn > 0 && t == auto_start_turn) {
@@ -722,9 +735,12 @@ public:
                 {
                     std::lock_guard<std::mutex> lk(mtx);
                     if (!peer_outbox.empty()) {
-                        out = std::move(peer_outbox.front());
-                        peer_outbox.pop_front();
-                        has = true;
+                        auto& front = peer_outbox.front();
+                        if (sim_rtt_ms == 0 || std::chrono::steady_clock::now() >= front.send_at) {
+                            out = std::move(front);
+                            peer_outbox.pop_front();
+                            has = true;
+                        }
                     }
                 }
                 if (!has) { Sleep(1); continue; }
@@ -891,6 +907,22 @@ int main(int argc, char** argv) {
     WSAStartup(MAKEWORD(2, 2), &wsa);
 
     Bridge b;
+    // Load defaults from gtmf_coop.ini (CLI flags always override INI values)
+    {
+        const char* ini = ".\\gtmf_coop.ini";
+        char buf[128] = {};
+        if (GetPrivateProfileStringA("coop", "host_ip", "", buf, sizeof(buf), ini) > 0) b.host_ip = buf;
+        if (GetPrivateProfileStringA("coop", "player_name", "", buf, sizeof(buf), ini) > 0) b.player_name = buf;
+        if (GetPrivateProfileStringA("coop", "winpos", "", buf, sizeof(buf), ini) > 0) b.client_winpos = buf;
+        int p = GetPrivateProfileIntA("coop", "port", 0, ini);
+        if (p > 0 && p <= 65535) b.port = static_cast<uint16_t>(p);
+        int st = GetPrivateProfileIntA("coop", "step_ms", 0, ini);
+        if (st >= 20 && st <= 200) b.step_ms = static_cast<uint32_t>(st);
+        int dl = GetPrivateProfileIntA("coop", "input_delay", 0, ini);
+        if (dl >= 1 && dl <= 20) b.input_delay = static_cast<uint32_t>(dl);
+        int sl = GetPrivateProfileIntA("coop", "slot", -1, ini);
+        if (sl >= 0 && sl <= 7) b.slot = sl;
+    }
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--host") b.is_host = true;
@@ -901,17 +933,19 @@ int main(int argc, char** argv) {
         else if (a == "--step" && i + 1 < argc) b.step_ms = static_cast<uint32_t>(atoi(argv[++i]));
         else if (a == "--delay" && i + 1 < argc) b.input_delay = static_cast<uint32_t>(atoi(argv[++i]));
         else if (a == "--auto-start-turn" && i + 1 < argc) b.auto_start_turn = static_cast<uint32_t>(atoi(argv[++i]));
+        else if (a == "--sim-rtt-ms" && i + 1 < argc) b.sim_rtt_ms = static_cast<uint32_t>(atoi(argv[++i]));
         else if (a == "--winpos" && i + 1 < argc) b.client_winpos = argv[++i];
         else if (a == "--no-auto-launch") b.auto_launch_tac = false;
     }
-    if (b.player_name == "Player") b.player_name = b.is_host ? "Host" : "Client";
+    if (b.player_name == "Player" || b.player_name.empty()) b.player_name = b.is_host ? "Host" : "Client";
 
     gtmf::log::init("bridge", b.slot);
     printf("=============================================================\n");
-    printf("  GTMF Co-op Bridge (%s) | Slot %d | Port %u | Step %ums | Delay %u\n",
+    printf("  GTMF Co-op Bridge (%s) | Slot %d | Port %u | Step %ums | Delay %u%s\n",
            b.is_host ? "HOST" : ("CLIENT -> " + b.host_ip).c_str(),
-           b.slot, b.port, b.step_ms, b.input_delay);
-    printf("  Commands: status | pause | speed <50|100|200> | quit\n");
+           b.slot, b.port, b.step_ms, b.input_delay,
+           b.sim_rtt_ms ? (" | SimRTT " + std::to_string(b.sim_rtt_ms) + "ms").c_str() : "");
+    printf("  Commands: status | launch | ready | start | pause | speed <50|100|200> | quit\n");
     printf("=============================================================\n");
 
     std::thread t_tcp(&Bridge::tcp_loop, &b);

@@ -32,4 +32,5 @@ if errorlevel 1 exit /b 1
 
 copy /Y build\dinput8.dll ..\dinput8.dll >nul
 copy /Y build\gtmf_coop_bridge.exe ..\gtmf_coop_bridge.exe >nul
+if not exist ..\gtmf_coop.ini copy /Y gtmf_coop.ini ..\gtmf_coop.ini >nul
 echo [OK] Built and deployed dinput8.dll + gtmf_coop_bridge.exe to game root!
