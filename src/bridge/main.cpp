@@ -69,6 +69,9 @@ public:
 
     // Lockstep state
     bool     lockstep_running = false;
+    bool     host_deploy_ready = false;
+    bool     client_deploy_ready = false;
+    bool     battle_started = false;
     uint32_t next_send_turn   = 0;
     uint32_t next_commit_turn = 0;
     bool     desired_paused   = false;
@@ -94,6 +97,12 @@ public:
         pipe_outbox.push_back(std::move(m));
     }
 
+    uint8_t compute_deploy_flags_locked() const {
+        return static_cast<uint8_t>((host_deploy_ready ? 1u : 0u) |
+                                    (client_deploy_ready ? 2u : 0u) |
+                                    (battle_started ? 4u : 0u));
+    }
+
     void push_status_to_mod() {
         PeerStatusPayload st{};
         st.role = is_host ? 0 : 1;
@@ -104,9 +113,19 @@ public:
         st.input_delay = input_delay;
         {
             std::lock_guard<std::mutex> lk(mtx);
+            st.deploy_flags = compute_deploy_flags_locked();
             strncpy_s(st.peer_name, peer_name.c_str(), _TRUNCATE);
         }
         queue_pipe(MsgType::PeerStatus, &st, sizeof(st));
+    }
+
+    void broadcast_deploy_flags_locked() {
+        uint8_t flags = compute_deploy_flags_locked();
+        NetMsg mp{MsgType::DeployReady, {flags}};
+        pipe_outbox.push_back(mp);
+        if (is_host) {
+            peer_outbox.push_back(mp);
+        }
     }
 
     void reset_lockstep_session_locked() {
@@ -114,6 +133,9 @@ public:
         local_hashes.clear();
         remote_hashes.clear();
         pending_local_events.clear();
+        host_deploy_ready = false;
+        client_deploy_ready = false;
+        battle_started = false;
         next_send_turn = 0;
         next_commit_turn = 0;
         desired_paused = false;
@@ -255,8 +277,12 @@ public:
                         peer_outbox.push_back({MsgType::TurnInput, std::move(pkt)});
                         try_commit_turns_locked();
 
-                        if (is_host && auto_start_turn > 0 && t == auto_start_turn) {
+                        if (is_host && !battle_started && auto_start_turn > 0 && t == auto_start_turn) {
                             printf("[CO-OP] Auto-triggering synchronized End Placement + Start Battle at turn %u\n", t);
+                            host_deploy_ready = true;
+                            client_deploy_ready = true;
+                            battle_started = true;
+                            broadcast_deploy_flags_locked();
                             pipe_outbox.push_back({MsgType::StartBattleGo, {}});
                         }
                     }
@@ -309,6 +335,18 @@ public:
                 std::lock_guard<std::mutex> lk(mtx);
                 if (c->kind == 1) desired_paused = !desired_paused;
                 else if (c->kind == 2 && c->speed_x100 > 0) desired_speed = c->speed_x100;
+                else if (c->kind == 3 && !battle_started) {
+                    host_deploy_ready = !host_deploy_ready;
+                    printf("[DEPLOY] Host ready=%d (Client ready=%d)\n",
+                           host_deploy_ready ? 1 : 0, client_deploy_ready ? 1 : 0);
+                    if (host_deploy_ready && client_deploy_ready) {
+                        battle_started = true;
+                        printf("[DEPLOY] Both players READY -> starting battle synchronously!\n");
+                        pipe_outbox.push_back({MsgType::StartBattleGo, {}});
+                    }
+                    broadcast_deploy_flags_locked();
+                    break;
+                }
                 printf("[CTRL] Host applied control kind=%u paused=%d speed=%.2fx\n",
                        c->kind, desired_paused ? 1 : 0, desired_speed / 100.0f);
             } else {
@@ -406,8 +444,31 @@ public:
                 std::lock_guard<std::mutex> lk(mtx);
                 if (c->kind == 1) desired_paused = !desired_paused;
                 else if (c->kind == 2 && c->speed_x100 > 0) desired_speed = c->speed_x100;
+                else if (c->kind == 3 && !battle_started) {
+                    client_deploy_ready = !client_deploy_ready;
+                    printf("[DEPLOY] Client ready=%d (Host ready=%d)\n",
+                           client_deploy_ready ? 1 : 0, host_deploy_ready ? 1 : 0);
+                    if (host_deploy_ready && client_deploy_ready) {
+                        battle_started = true;
+                        printf("[DEPLOY] Both players READY -> starting battle synchronously!\n");
+                        pipe_outbox.push_back({MsgType::StartBattleGo, {}});
+                    }
+                    broadcast_deploy_flags_locked();
+                    break;
+                }
                 printf("[CTRL] Client requested control kind=%u -> paused=%d speed=%.2fx\n",
                        c->kind, desired_paused ? 1 : 0, desired_speed / 100.0f);
+            }
+            break;
+        }
+        case MsgType::DeployReady: {
+            if (!is_host && len >= 1) {
+                uint8_t flags = data[0];
+                std::lock_guard<std::mutex> lk(mtx);
+                host_deploy_ready = (flags & 1u) != 0;
+                client_deploy_ready = (flags & 2u) != 0;
+                battle_started = (flags & 4u) != 0;
+                pipe_outbox.push_back({MsgType::DeployReady, {flags}});
             }
             break;
         }
@@ -717,7 +778,17 @@ int main(int argc, char** argv) {
                    b.desired_paused ? 1 : 0, b.desired_speed / 100.0f);
         } else if (line == "start" && b.is_host) {
             printf("[HOST] Triggering synchronized End Placement + Start Battle...\n");
+            {
+                std::lock_guard<std::mutex> lk(b.mtx);
+                b.host_deploy_ready = true;
+                b.client_deploy_ready = true;
+                b.battle_started = true;
+                b.broadcast_deploy_flags_locked();
+            }
             b.queue_pipe(MsgType::StartBattleGo, nullptr, 0);
+        } else if (line == "ready") {
+            LocalControlPayload c{3, 0, 0};
+            b.handle_mod_msg(MsgType::LocalControlReq, reinterpret_cast<uint8_t*>(&c), sizeof(c));
         } else if (line == "pause") {
             LocalControlPayload c{1, 0, 0};
             b.handle_mod_msg(MsgType::LocalControlReq, reinterpret_cast<uint8_t*>(&c), sizeof(c));

@@ -1128,17 +1128,9 @@ uint8_t __fastcall Detour_DoEndPlacement(void* intereff) {
     g_intereff = intereff;
     uint8_t replaying = *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(intereff) + rva::INTERF_OFF_REPLAYING_FLAG);
     if (coop::LockstepManager::instance().is_lockstep_active() && !replaying && !tl_in_lockstep_tick) {
-        LOG_INFO("Intercepted local End Placement in Co-op mode");
-        if (coop::LockstepManager::instance().is_host()) {
-            ScopedTacPlcLock plc_lock;
-            auto ser_phase = reinterpret_cast<SerializePhase_t>(g_adv_interf + rva::INTERF_SERIALIZE_PHASE);
-            tl_capturing_phase = true;
-            tl_phase_is_end_plc = true;
-            ser_phase(intereff, 1);
-            tl_capturing_phase = false;
-        }
+        LOG_INFO("Intercepted local End Placement in Co-op -> toggling deploy ready (waiting for both players)");
         coop::LockstepManager::instance().request_deploy_ready();
-        return 0; // Executed synchronously via DT3d replay_event once committed!
+        return 0; // Executed synchronously via StartBattleGo + DT3d replay_event once both peers are ready!
     }
     auto orig = reinterpret_cast<PhaseFn_t>(g_hk_end_placement.trampoline);
     return orig(intereff);
@@ -1148,15 +1140,7 @@ uint8_t __fastcall Detour_DoStartBattle(void* intereff) {
     g_intereff = intereff;
     uint8_t replaying = *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(intereff) + rva::INTERF_OFF_REPLAYING_FLAG);
     if (coop::LockstepManager::instance().is_lockstep_active() && !replaying && !tl_in_lockstep_tick) {
-        LOG_INFO("Intercepted local Start Battle in Co-op mode");
-        if (coop::LockstepManager::instance().is_host()) {
-            ScopedTacPlcLock plc_lock;
-            auto ser_phase = reinterpret_cast<SerializePhase_t>(g_adv_interf + rva::INTERF_SERIALIZE_PHASE);
-            tl_capturing_phase = true;
-            tl_phase_is_end_plc = false;
-            ser_phase(intereff, 0);
-            tl_capturing_phase = false;
-        }
+        LOG_INFO("Intercepted local Start Battle in Co-op -> toggling deploy ready (waiting for both players)");
         coop::LockstepManager::instance().request_deploy_ready();
         return 0;
     }

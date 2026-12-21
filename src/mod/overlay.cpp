@@ -97,9 +97,10 @@ ID3D11DepthStencilState* g_ds = nullptr;
 
 std::vector<Vertex2D>   g_verts;
 std::atomic<bool>       g_visible{true};
+bool                    g_f8_prev = false;
 bool                    g_f9_prev = false;
 bool                    g_f10_prev = false;
-bool                    g_f11_prev = false;
+bool                    g_speed_prev = false;
 bool                    g_user_toggled_hud = false;
 uint16_t                g_speed_idx = 1; // 0=50, 1=100, 2=200
 
@@ -267,52 +268,67 @@ void push_text(float x, float y, float scale, const char* txt, float r, float g,
     }
 }
 
-void poll_hotkeys() {
+void poll_hotkeys(const coop::HudSnapshot& snap) {
     // Only process hotkeys for the currently focused window (critical for 1-PC 2-instance testing!)
     if (g_subclassed_hwnd && GetForegroundWindow() != g_subclassed_hwnd) {
-        g_f9_prev = g_f10_prev = g_f11_prev = false;
+        g_f8_prev = g_f9_prev = g_f10_prev = g_speed_prev = false;
         return;
     }
-    bool f9  = (GetAsyncKeyState(VK_F9)  & 0x8000) != 0;
-    bool f10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
-    bool f11 = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
+    bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool f8   = (GetAsyncKeyState(VK_F8)  & 0x8000) != 0;
+    bool f9   = (GetAsyncKeyState(VK_F9)  & 0x8000) != 0;
+    bool f10  = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+    // Note: bare F11 is GTMF's own default Pause key (do_pause), so use Ctrl+F10 for Co-op speed!
+    bool spd_key = ctrl && f10;
+    bool pause_key = !ctrl && f10;
 
+    if (f8 && !g_f8_prev && snap.lockstep_active && !snap.battle_started) {
+        coop::LockstepManager::instance().request_deploy_ready();
+    }
     if (f9 && !g_f9_prev) {
         g_user_toggled_hud = true;
         g_visible.store(!g_visible.load());
     }
-    if (f10 && !g_f10_prev) coop::LockstepManager::instance().request_pause_toggle();
-    if (f11 && !g_f11_prev) {
+    if (pause_key && !g_f10_prev && snap.lockstep_active) {
+        coop::LockstepManager::instance().request_pause_toggle();
+    }
+    if (spd_key && !g_speed_prev && snap.lockstep_active) {
         static const uint16_t speeds[3] = {50, 100, 200};
+        if (snap.speed_x100 <= 60) g_speed_idx = 0;
+        else if (snap.speed_x100 <= 140) g_speed_idx = 1;
+        else g_speed_idx = 2;
         g_speed_idx = (g_speed_idx + 1) % 3;
         coop::LockstepManager::instance().request_speed_set(speeds[g_speed_idx]);
     }
+    g_f8_prev = f8;
     g_f9_prev = f9;
-    g_f10_prev = f10;
-    g_f11_prev = f11;
+    g_f10_prev = pause_key;
+    g_speed_prev = spd_key;
 }
 
 void render_hud(IDXGISwapChain* sc) {
     DXGI_SWAP_CHAIN_DESC desc{};
     sc->GetDesc(&desc);
     ensure_window_hooks(desc.OutputWindow);
-    poll_hotkeys();
+    auto snap = coop::LockstepManager::instance().get_hud_snapshot();
+    poll_hotkeys(snap);
     if (!g_visible.load()) return;
     if (!ensure_d3d_resources(sc)) return;
 
     float sw = static_cast<float>(desc.BufferDesc.Width  ? desc.BufferDesc.Width  : 1280);
     float sh = static_cast<float>(desc.BufferDesc.Height ? desc.BufferDesc.Height : 720);
 
-    auto snap = coop::LockstepManager::instance().get_hud_snapshot();
     // Stay invisible in offline Single-Player unless the user explicitly toggles F9
     if (!snap.bridge_connected && !g_user_toggled_hud) return;
+
+    bool show_deploy_bar = snap.lockstep_active && !snap.battle_started && !snap.desync_detected;
 
     g_verts.clear();
     // Position cleanly below the game's top tactical toolbar (never overlapping icons)
     float px = 12.0f;
     float py = (sh * 0.105f > 56.0f) ? (sh * 0.105f) : 56.0f;
-    float pw = 496.0f;
-    float ph = snap.desync_detected ? 102.0f : 76.0f;
+    float pw = 516.0f;
+    float ph = (snap.desync_detected || show_deploy_bar) ? 102.0f : 76.0f;
 
     // Subtle drop shadow + dark military slate card + olive/brass header accent
     push_rect(px + 3.0f, py + 3.0f, pw, ph, 0.0f, 0.0f, 0.0f, 0.45f, sw, sh);
@@ -337,7 +353,7 @@ void render_hud(IDXGISwapChain* sc) {
              snap.peer_connected ? (snap.peer_name.empty() ? "LINKED" : snap.peer_name.c_str()) : "NONE",
              snap.rtt_ms, snap.current_turn, snap.speed_x100 / 100.0f,
              snap.paused ? "[PAUSED]" : (snap.stalled ? "[SYNCING]" : ""));
-    snprintf(line3, sizeof(line3), "SEED:%08X  DT1:%08X  ORD:%u/%u  [F9 HUD  F10 PAUSE  F11 SPD]",
+    snprintf(line3, sizeof(line3), "SEED:%08X  DT1:%08X  ORD:%u/%u  [F9 HUD  F10 PAUSE  ^F10 SPD]",
              snap.battle_seed, snap.last_dt1_hash, snap.orders_sent, snap.orders_executed);
 
     push_text(px + 28.0f, py + 10.0f, 1.45f, line1, 0.95f, 0.97f, 0.91f, 1.0f, sw, sh);
@@ -349,6 +365,18 @@ void render_hud(IDXGISwapChain* sc) {
         snprintf(line4, sizeof(line4), "DESYNC T%u  HOST:%08X  CLIENT:%08X",
                  snap.desync_turn, snap.desync_host_hash, snap.desync_client_hash);
         push_text(px + 14.0f, py + 77.0f, 1.35f, line4, 1.0f, 0.94f, 0.94f, 1.0f, sw, sh);
+    } else if (show_deploy_bar) {
+        bool host_rdy   = snap.is_host ? snap.local_deploy_ready : snap.peer_deploy_ready;
+        bool client_rdy = snap.is_host ? snap.peer_deploy_ready  : snap.local_deploy_ready;
+        float br = snap.local_deploy_ready ? 0.14f : 0.24f;
+        float bg = snap.local_deploy_ready ? 0.34f : 0.22f;
+        float bb = snap.local_deploy_ready ? 0.16f : 0.10f;
+        push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, br, bg, bb, 0.94f, sw, sh);
+        snprintf(line4, sizeof(line4), "DEPLOY: HOST[%s]  CLIENT[%s]   [F8 %s]",
+                 host_rdy ? "READY" : "WAIT",
+                 client_rdy ? "READY" : "WAIT",
+                 snap.local_deploy_ready ? "UNREADY" : "READY UP");
+        push_text(px + 14.0f, py + 77.0f, 1.25f, line4, 0.96f, 0.96f, 0.88f, 1.0f, sw, sh);
     }
 
     if (g_verts.empty()) return;

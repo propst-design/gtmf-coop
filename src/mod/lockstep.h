@@ -30,6 +30,7 @@ struct HudSnapshot {
     bool     paused = false;
     bool     local_deploy_ready = false;
     bool     peer_deploy_ready = false;
+    bool     battle_started = false;
     bool     desync_detected = false;
     uint32_t rtt_ms = 0;
     uint32_t current_turn = 0;

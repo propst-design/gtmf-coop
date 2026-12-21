@@ -190,6 +190,11 @@ void LockstepManager::on_ipc_message(proto::MsgType type, const uint8_t* data, s
         std::lock_guard<std::mutex> lk(m_mtx);
         m_hud.peer_connected = st->peer_connected != 0;
         m_hud.peer_in_tac = st->peer_in_tac != 0;
+        bool h_rdy = (st->deploy_flags & 1u) != 0;
+        bool c_rdy = (st->deploy_flags & 2u) != 0;
+        m_hud.local_deploy_ready = (st->role == 0) ? h_rdy : c_rdy;
+        m_hud.peer_deploy_ready  = (st->role == 0) ? c_rdy : h_rdy;
+        m_hud.battle_started     = (st->deploy_flags & 4u) != 0;
         m_hud.rtt_ms = st->rtt_ms;
         m_hud.peer_name = std::string(st->peer_name, strnlen(st->peer_name, sizeof(st->peer_name)));
         if (active) {
@@ -272,8 +277,29 @@ void LockstepManager::on_ipc_message(proto::MsgType type, const uint8_t* data, s
         }
         break;
     }
+    case proto::MsgType::DeployReady: {
+        if (len < 1) break;
+        uint8_t flags = data[0];
+        bool h_rdy = (flags & 1u) != 0;
+        bool c_rdy = (flags & 2u) != 0;
+        bool started = (flags & 4u) != 0;
+        bool is_h = m_is_host.load();
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_hud.local_deploy_ready = is_h ? h_rdy : c_rdy;
+        m_hud.peer_deploy_ready  = is_h ? c_rdy : h_rdy;
+        m_hud.battle_started     = started;
+        LOG_INFO("Deploy state updated: host=%d client=%d started=%d",
+                 h_rdy ? 1 : 0, c_rdy ? 1 : 0, started ? 1 : 0);
+        break;
+    }
     case proto::MsgType::StartBattleGo: {
         LOG_INFO("Received StartBattleGo trigger from bridge");
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            m_hud.local_deploy_ready = true;
+            m_hud.peer_deploy_ready = true;
+            m_hud.battle_started = true;
+        }
         m_pending_start_battle.store(true);
         break;
     }

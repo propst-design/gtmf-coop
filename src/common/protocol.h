@@ -65,7 +65,7 @@ struct PeerStatusPayload {
     uint8_t  role;           // 0 = Host, 1 = Client
     uint8_t  peer_connected; // 0 or 1
     uint8_t  peer_in_tac;    // 0 or 1
-    uint8_t  reserved;
+    uint8_t  deploy_flags;   // bit0=host_ready, bit1=client_ready, bit2=battle_started
     uint32_t rtt_ms;
     uint32_t step_ms;
     uint32_t input_delay;
