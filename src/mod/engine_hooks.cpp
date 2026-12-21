@@ -286,6 +286,42 @@ void __fastcall Detour_SetBattleSeed(void* objman, uint32_t seed) {
     orig(objman, seed);
 }
 
+void run_empty_tick_no_sim(void* ct, uint32_t arg3) {
+    // Runs i_ctrltimer::tick in DT3 replay path with EMPTY tick_slices -> ZERO ctrl_tick dispatched,
+    // ZERO physics/AI/PRNG movement, while rendering & camera stay 100% smooth!
+    auto orig = reinterpret_cast<CtrltimerTick_t>(g_hk_ctrltimer_tick.trampoline);
+    auto get_ts = reinterpret_cast<GetTrackState_t>(g_base_main + rva::MAIN_GET_TRACK_STATE);
+    uint8_t* ts = get_ts();
+    uint8_t* ct_track_enabled = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(ct) + 0x2A9);
+
+    uint32_t saved_mode     = *reinterpret_cast<uint32_t*>(ts + 0x00);
+    uint8_t  saved_active   = *reinterpret_cast<uint8_t*>(ts + 0x04);
+    uint32_t saved_exp_hash = *reinterpret_cast<uint32_t*>(ts + 0x60);
+    uint8_t  saved_has_frm  = *reinterpret_cast<uint8_t*>(ts + 0x64);
+    uint8_t  saved_ct_flag  = *ct_track_enabled;
+    uintptr_t saved_vec[3];
+    memcpy(saved_vec, ts + 0x18, sizeof(saved_vec));
+
+    uintptr_t empty_vec[3] = {0, 0, 0};
+    *ct_track_enabled = 1;
+    *reinterpret_cast<uint32_t*>(ts + 0x00) = 2;
+    *reinterpret_cast<uint8_t*>(ts + 0x04)  = 1;
+    *reinterpret_cast<uint32_t*>(ts + 0x60) = 0;
+    *reinterpret_cast<uint8_t*>(ts + 0x64)  = 1;
+    memcpy(ts + 0x18, empty_vec, sizeof(empty_vec));
+
+    tl_in_lockstep_tick = true;
+    orig(ct, 0.0f, arg3);
+    tl_in_lockstep_tick = false;
+
+    memcpy(ts + 0x18, saved_vec, sizeof(saved_vec));
+    *reinterpret_cast<uint32_t*>(ts + 0x00) = saved_mode;
+    *reinterpret_cast<uint8_t*>(ts + 0x04)  = saved_active;
+    *reinterpret_cast<uint32_t*>(ts + 0x60) = saved_exp_hash;
+    *reinterpret_cast<uint8_t*>(ts + 0x64)  = saved_has_frm;
+    *ct_track_enabled = saved_ct_flag;
+}
+
 void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
     auto orig = reinterpret_cast<CtrltimerTick_t>(g_hk_ctrltimer_tick.trampoline);
     ensure_ctrltimer_vt_hooked(ct);
@@ -295,7 +331,13 @@ void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
 
     auto& ls = coop::LockstepManager::instance();
     if (!ls.is_lockstep_active()) {
-        // Single-player / Lobby: completely untouched behavior (+ passive DT1 hash diagnostics)
+        auto snap = ls.get_hud_snapshot();
+        if (snap.bridge_connected && snap.peer_connected) {
+            // Peer is connected and loading into this battle: hold simulation at 0 ticks until both finish loading!
+            run_empty_tick_no_sim(ct, arg3);
+            return;
+        }
+        // Single-player / Offline: completely untouched behavior (+ passive DT1 hash diagnostics)
         tl_got_dt1_hash = false;
         orig(ct, real_dt, arg3);
         if (tl_got_dt1_hash) {
@@ -307,14 +349,8 @@ void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
     // Co-op Lockstep Mode!
     coop::CommittedTurn turn;
     if (!ls.pop_next_turn(turn)) {
-        // Waiting for peer packet: keep rendering smoothly at 60 FPS with 0 simulation progress
-        uint8_t* paused_ptr = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(ct) + 0x298);
-        uint8_t saved_pause = *paused_ptr;
-        *paused_ptr = 1;
-        tl_in_lockstep_tick = true;
-        orig(ct, 0.0f, arg3);
-        tl_in_lockstep_tick = false;
-        *paused_ptr = saved_pause;
+        // Between 50ms lockstep turns or waiting for peer: render-only frame with ZERO simulation ticks!
+        run_empty_tick_no_sim(ct, arg3);
         return;
     }
 
