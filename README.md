@@ -1,32 +1,40 @@
 # Graviteam Tactics: Mius-Front — 2-Player Co-op Mod
 
-Non-invasive 2-player deterministic lockstep Co-op (same side vs. AI) for **Graviteam Tactics: Mius-Front** supporting both **Quick Battle (Skirmish)** and **Campaign Co-op** (`opgame -> tacgame -> opgame`) over LAN or WAN.
+Non-invasive 2-player deterministic lockstep Co-op (same side vs. AI) for **Graviteam Tactics: Mius-Front** supporting both **Quick Battle (Skirmish)** and **Campaign Co-op** (`opgame -> tacgame -> opgame`) over LAN or WAN — with a built-in **In-Game Co-op Control Menu (`F6`)** and **Diegetic Tactical Markers**.
 
-Zero vanilla game files are permanently modified.
+Zero vanilla game files are permanently modified. Single-Player works completely normally when offline.
 
 ---
 
-## Quick Start
+## Install (Ready-to-Play Release)
 
-### 1. Test on 1 PC (2 side-by-side windows)
-1. Double-click **`gtmf_coop\launch_1pc_test.bat`**.
-2. Choose:
-   - **`[1]` Campaign / Quick Battle Menu**: Opens the Host menu on the left. Pick any Quick Battle or Campaign tactical battle — the Client window automatically receives the battle and launches on the right!
-   - **`[2]` Instant Side-by-Side Battle**: Immediately launches both Host and Client into the most recent battle (`tacgame_image.cfgpack`).
-3. Once both windows finish loading into Deployment, press **`F8`** in each window (or click the game's Start Battle button in each window) to ready up and start combat synchronously.
+1. Download **`gtmf-coop-v0.1.0.zip`** from the [Releases](../../releases) page.
+2. Extract its contents directly into your **`Graviteam Tactics Mius-Front`** game folder (the folder containing `starter_x64.exe`).
+3. Click **Play** in Steam as normal!
 
-### 2. Play on 2 PCs across WAN / LAN
-Both players must have the **same game version and DLC/mods** and copy `dinput8.dll`, `gtmf_coop_bridge.exe`, `gtmf_coop.ini`, and `gtmf_coop\launch_*.bat` into their game folder (or run `gtmf_coop\build.bat`).
+> **DLC Compatibility**: Players do **not** need identical DLC libraries — you only both need the specific DLC required for the operation/battle you choose to play. Base-game 1943 WW2 Mius-Front battles work for everyone with zero DLC.
 
-- **Networking**: Forward **TCP port `27055`** on the Host's router, **or** connect both PCs via **ZeroTier / Tailscale / Radmin VPN**.
+---
+
+## Quick Start (2 PCs across WAN / LAN — In-Game Menu)
+
+No batch scripts required — launch straight from Steam!
+
+- **Networking**: Forward **TCP port `27055`** on the Host's router, **or** connect both PCs via **Tailscale / ZeroTier / Radmin VPN**.
 - **Host**:
-  1. Run **`gtmf_coop\launch_host.bat`** (choose delay `2` for LAN, `4` for WAN).
-  2. Wait until the Host Bridge console prints `[NET] Peer TCP connected!`.
-  3. Start any **Quick Battle** or play your **Campaign** operational turn and enter a tactical battle — your partner automatically receives the synced battle package and joins in lockstep!
-  4. When the tactical battle finishes, Host returns cleanly to the Campaign operational map with full battle results preserved.
+  1. Launch **Graviteam Tactics: Mius-Front** from Steam.
+  2. Click **`[F6] CO-OP MENU`** (top-left) or press **`F6`**.
+  3. Set your **Player Name** and **Delay** (`2` for LAN, `4` for WAN), then click **`HOST CO-OP`**.
+  4. Start any **Quick Battle (Skirmish)** or play your **Campaign** operational turn and enter a tactical battle — your partner automatically receives the synced battle package and joins in lockstep!
+  5. When the tactical battle finishes, Host returns cleanly to the Campaign operational map with full battle results preserved.
 - **Client**:
-  1. Run **`gtmf_coop\launch_client.bat`** and enter the Host's IP (or save `host_ip=...` in `gtmf_coop.ini`).
-  2. Leave the Client Bridge console open — tactical battles launch automatically whenever the Host starts one!
+  1. Launch **Graviteam Tactics: Mius-Front** from Steam.
+  2. Click **`[F6] CO-OP MENU`** or press **`F6`**.
+  3. Enter (or click **`PASTE IP`** for) the Host's IP address, choose matching **Delay**, and click **`JOIN CO-OP`**.
+  4. Wait on the menu — as soon as the Host starts a battle, your game automatically receives the battle and launches into tactical combat in sync!
+
+### Optional: 1-PC Dual-Instance Testing
+- Run **`gtmf_coop\launch_1pc_test.bat`** to test two auto-sized side-by-side windows (`[1]` Menu, `[2]` Instant Battle, `[3]` Fullscreen Alt-Tab).
 
 ---
 
@@ -34,7 +42,8 @@ Both players must have the **same game version and DLC/mods** and copy `dinput8.
 
 | Key | Action |
 |---|---|
-| **`F8`** | Toggle **Deploy Ready** during deployment (or click native Start Battle). Battle begins synchronously once both Host and Client are ready. |
+| **`F6`** | Open / Close the **In-Game Co-op Control Menu** (`SESSION`, `BATTLE`, `MARKERS & HUD`). |
+| **`F8`** | Toggle **Deploy Ready** during deployment (or click native Start Battle / menu button). Battle starts synchronously once both players are ready. |
 | **`F9`** | Show / Hide the Co-op HUD overlay (hidden automatically in offline Single-Player). |
 | **`F10`** | Toggle **Co-op Pause** (native game Pause / `Enter` / `F11` also syncs automatically). |
 | **`Ctrl + F10`** | Cycle **Co-op Game Speed** (`0.5x` / `1.0x` / `2.0x`). Native `+`/`-` speed controls also sync. |
@@ -43,23 +52,33 @@ Both players must have the **same game version and DLC/mods** and copy `dinput8.
 | **`Alt + Middle Click` / `Alt + E`** | Drop a **DEFEND / SUPPORT** tactical ping (emerald) visible on both screens. |
 | **`Alt + T`** | Toggle soft **Platoon Claim** badge (`[H] HOST` / `[C] CLIENT`) on your currently selected platoon(s). |
 
-Both players share command of the same side vs. AI, have completely independent cameras and 2D tactical map (`M`) views, and automatically see diegetic markers for each other's camera reticle, selected units, recent orders, claimed platoons, and tactical pings.
+Both players share command of the same side vs. AI, have completely independent cameras and 2D tactical map (`M`) views, and automatically see diegetic markers for each other's camera reticle, selected units, recent orders, claimed platoons, and tactical pings (all individually toggleable in the `F6 -> MARKERS & HUD` tab).
+
+---
+
+## Building from Source
+
+Requires Visual Studio 2019+ x64 Build Tools (`cl.exe`):
+
+```bat
+cd gtmf_coop
+build.bat
+```
+
+Outputs `dinput8.dll` and `gtmf_coop_bridge.exe` into `gtmf_coop\build\` and copies them into the parent game root folder.
 
 ---
 
 ## Configuration (`gtmf_coop.ini`)
 
-Located in the game root folder next to `gtmf_coop_bridge.exe`:
-- `host_ip`: Default Host IP for `launch_client.bat`.
-- `port`: TCP port (default `27055`).
-- `player_name`: Name shown on your partner's Co-op HUD.
-- `step_ms`: Lockstep tick size in ms (default `50` = 20 Hz).
-- `input_delay`: Lockstep input buffer in turns (`2` = 100 ms for LAN; `4` = 200 ms for WAN).
+Automatically managed by the in-game `F6` menu (stored in the game root next to `gtmf_coop_bridge.exe`):
+- `[coop]`: `host_ip`, `port` (default `27055`), `player_name`, `step_ms` (`50`), `input_delay` (`2` LAN / `4` WAN), `slot` (`0`).
+- `[ui]`: `show_peer_view`, `show_pings`, `show_unit_markers`, `show_claims`, `compact_hud`.
 
 ---
 
-## Troubleshooting & Uninstall
+## Troubleshooting & Clean Uninstall
 
 - **Logs**: Written to `gtmf_coop\logs\` (`bridge_slot*.log`, `mod_slot*.log`).
-- **Single-Player**: Launch the game normally through Steam (without running a Bridge). The mod stays dormant, keeps full multi-threading, and hides the HUD.
-- **Clean Uninstall**: Run **`gtmf_coop\uninstall.bat`** to remove `dinput8.dll` and `gtmf_coop_bridge.exe` and restore any `.sp_backup` file.
+- **Single-Player**: Launch the game normally through Steam without clicking Host/Join. The mod stays dormant, preserves full native multithreading, and keeps the HUD hidden.
+- **Clean Uninstall**: Run **`uninstall_coop.bat`** (or `gtmf_coop\uninstall.bat`) or simply delete `dinput8.dll`, `gtmf_coop_bridge.exe`, and `gtmf_coop.ini` from your game folder.
