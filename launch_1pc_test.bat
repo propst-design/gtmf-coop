@@ -33,9 +33,9 @@ if "%MODE%"=="2" (
     echo Launching Client Tactical Battle (right window)...
     start "" /B cmd /c "set GTMF_COOP_SLOT=1&& set GTMF_COOP_WINPOS=960,0,960,540&& starter_x64.exe root\programs\tacgame.progpack"
 ) else (
-    echo Launching Host Menu/Campaign (left window)...
-    echo Pick any Quick Battle or Campaign battle on Host -- Client will auto-join!
-    start "" /B cmd /c "set GTMF_COOP_SLOT=0&& set GTMF_COOP_WINPOS=0,0,960,540&& starter_x64.exe root\programs\opgame.progpack"
+    echo Launching Host Menu/Campaign...
+    echo Pick any WW2 or DLC Quick Battle / Campaign battle on Host -- Client will auto-join!
+    start "" /B cmd /c "set GTMF_COOP_SLOT=0&& set GTMF_COOP_WINPOS=0,0,960,540&& starter_x64.exe"
 )
 
 echo.

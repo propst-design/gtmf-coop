@@ -120,7 +120,7 @@ LRESULT CALLBACK Detour_GameWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return CallWindowProcA(g_orig_wndproc, hwnd, msg, wp, lp);
 }
 
-void ensure_window_hooks(HWND hwnd) {
+void ensure_window_hooks(HWND hwnd, bool allow_winpos) {
     if (!hwnd || !IsWindow(hwnd)) return;
     std::lock_guard<std::mutex> lk(g_hwnd_mtx);
     engine::set_game_hwnd(hwnd);
@@ -136,7 +136,8 @@ void ensure_window_hooks(HWND hwnd) {
             PostMessageA(hwnd, WM_ACTIVATEAPP, TRUE, 0);
         }
     }
-    if (!g_winpos_applied) {
+    // Only apply GTMF_COOP_WINPOS inside tacgame once D3D11 Present is live (never resize opgame menu mid-init!)
+    if (allow_winpos && !g_winpos_applied && GetModuleHandleA("adv_interf.codelib") != nullptr) {
         g_winpos_applied = true;
         char buf[64] = {};
         if (GetEnvironmentVariableA("GTMF_COOP_WINPOS", buf, sizeof(buf)) > 0) {
@@ -668,7 +669,7 @@ void poll_hotkeys(const coop::HudSnapshot& snap) {
 void render_hud(IDXGISwapChain* sc) {
     DXGI_SWAP_CHAIN_DESC desc{};
     sc->GetDesc(&desc);
-    ensure_window_hooks(desc.OutputWindow);
+    ensure_window_hooks(desc.OutputWindow, true);
     auto snap = coop::LockstepManager::instance().get_hud_snapshot();
     poll_hotkeys(snap);
     if (!g_visible.load()) return;
@@ -899,7 +900,7 @@ void ensure_hwnd_subclassed_early() {
         return TRUE;
     }, reinterpret_cast<LPARAM>(&ctx));
     if (ctx.found) {
-        ensure_window_hooks(ctx.found);
+        ensure_window_hooks(ctx.found, false);
     }
 }
 

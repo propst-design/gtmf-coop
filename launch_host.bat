@@ -29,7 +29,7 @@ timeout /t 1 /nobreak >nul
 echo Launching Graviteam Tactics: Mius-Front...
 set SteamAppId=312980
 set GTMF_COOP_SLOT=0
-start "" starter_x64.exe root\programs\opgame.progpack
+start "" starter_x64.exe
 
 echo.
 echo Wait for your partner's Bridge to connect, then start any Quick Battle or Campaign battle.

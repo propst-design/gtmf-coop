@@ -27,10 +27,12 @@ void bootstrap_worker() {
     gtmf::log::init("mod", slot);
     LOG_INFO("GTMF Co-op Mod loaded (PID=%lu, slot=%d)", GetCurrentProcessId(), slot);
 
-    // Wait up to 20s for GRAVITECH3 codelibs to finish loading
+    // Wait up to 20s for GRAVITECH3 codelibs to finish loading (tacgame, opgame, OR qbattle!)
     for (int i = 0; i < 400 && g_running.load(); ++i) {
         if (GetModuleHandleA("base_main.codelib") &&
-            (GetModuleHandleA("adv_interf.codelib") || GetModuleHandleA("adv_opgame.codelib"))) {
+            (GetModuleHandleA("adv_interf.codelib") ||
+             GetModuleHandleA("adv_opgame.codelib") ||
+             GetModuleHandleA("adv_qbattle.codelib"))) {
             break;
         }
         Sleep(50);
