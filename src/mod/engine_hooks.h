@@ -27,7 +27,10 @@ namespace rva {
     // adv_game.codelib
     constexpr uintptr_t GAME_ANIMCH_UPDATE        = 0x10C7A0; // stolen = 16 bytes (zero camera LOD pose period)
     constexpr uintptr_t GAME_AIMAP_THREAD_PROC    = 0x116C70; // _beginthreadex -> 0 forces sync main-thread fallback
-    constexpr uintptr_t GAME_PATH_THREAD_ENTRY    = 0x169270; // captures PathManager* for CS lock + turn drain
+    constexpr uintptr_t GAME_PATH_THREAD_ENTRY    = 0x169270; // captures PathManager* + thread ID for lockstep barrier
+    constexpr uintptr_t GAME_PATH_SLEEP_RET_MID1  = 0x165D74; // return addr of mid-pass Sleep() (long branch)
+    constexpr uintptr_t GAME_PATH_SLEEP_RET_MID2  = 0x165DAA; // return addr of mid-pass Sleep() (short branch)
+    constexpr uintptr_t GAME_PATH_SLEEP_RET_PASS  = 0x165F80; // return addr of end-of-pass Sleep() in Path thread
 
     // adv_interf.codelib
     constexpr uintptr_t INTERF_ISSUE_BG_ORDER     = 0x13FA0; // stolen = 16 bytes
