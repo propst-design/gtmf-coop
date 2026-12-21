@@ -452,7 +452,7 @@ public:
             queue_peer(MsgType::BattleLoaded, nullptr, 0);
             {
                 std::lock_guard<std::mutex> lk(mtx);
-                reset_lockstep_session_locked();
+                if (!lockstep_running) reset_lockstep_session_locked();
             }
             push_status_to_mod();
             break;
@@ -567,7 +567,7 @@ public:
             printf("[NET] Peer battle loaded (Frame 1 ready)!\n");
             {
                 std::lock_guard<std::mutex> lk(mtx);
-                reset_lockstep_session_locked();
+                if (!lockstep_running) reset_lockstep_session_locked();
             }
             push_status_to_mod();
             break;

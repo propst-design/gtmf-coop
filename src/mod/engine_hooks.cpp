@@ -1,5 +1,6 @@
 #include "engine_hooks.h"
 #include "lockstep.h"
+#include "overlay.h"
 #include "../common/hook.h"
 #include "../common/log.h"
 #include <windows.h>
@@ -488,6 +489,8 @@ static bool raycast_ndc_to_terrain(void* intereff, const float vp[16], const flo
     return true;
 }
 
+static HWND get_real_fg_hwnd();
+
 static void update_diegetic_coop_scene(void* intereff, HWND hwnd) {
     auto& ls = coop::LockstepManager::instance();
     if (!ls.is_lockstep_active()) return;
@@ -516,7 +519,7 @@ static void update_diegetic_coop_scene(void* intereff, HWND hwnd) {
     }
 
     // Poll diegetic ping & platoon-claim hotkeys ONLY when this game window is focused!
-    if (hwnd && GetForegroundWindow() == hwnd) {
+    if (hwnd && get_real_fg_hwnd() == hwnd) {
         bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
         bool lmb = alt && ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
         bool rmb = alt && ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
@@ -639,14 +642,257 @@ using GetForegroundWindow_t = HWND(WINAPI*)();
 GetForegroundWindow_t g_orig_GetForegroundWindow = nullptr;
 std::atomic<HWND> g_game_hwnd{nullptr};
 
+HWND get_real_fg_hwnd() {
+    return g_orig_GetForegroundWindow ? g_orig_GetForegroundWindow() : ::GetForegroundWindow();
+}
+
+bool is_game_focused() {
+    HWND me = g_game_hwnd.load();
+    if (!me) return true;
+    return get_real_fg_hwnd() == me;
+}
+
 HWND WINAPI Detour_MainGetForegroundWindow() {
     HWND h = g_game_hwnd.load();
     auto snap = coop::LockstepManager::instance().get_hud_snapshot();
     if (h && snap.bridge_connected) {
         return h;
     }
-    return g_orig_GetForegroundWindow ? g_orig_GetForegroundWindow() : GetForegroundWindow();
+    return get_real_fg_hwnd();
 }
+
+// =========================================================================
+// Native Pre-Init Co-op Split-Window & Focus-Gated Input Isolation Hooks
+// =========================================================================
+// Instead of resizing HWND post-init inside Present (which mismatches D3D11
+// depth buffer size & triggers Steam Overlay WndProc recursion), we report
+// the virtual half-monitor geometry BEFORE i_window & i_render initialize!
+std::atomic<bool> g_has_winpos{false};
+RECT              g_winpos_rect{0, 0, 1280, 960};
+int               g_winpos_x = 0, g_winpos_y = 0, g_winpos_w = 1280, g_winpos_h = 960;
+
+void init_winpos_from_env(bool is_tacgame) {
+    g_has_winpos.store(false);
+    if (!is_tacgame) return;
+    char buf[64] = {};
+    if (GetEnvironmentVariableA("GTMF_COOP_WINPOS", buf, sizeof(buf)) == 0 || !buf[0]) return;
+
+    RECT work{0, 0, ::GetSystemMetrics(SM_CXSCREEN), ::GetSystemMetrics(SM_CYSCREEN)};
+    SystemParametersInfoA(SPI_GETWORKAREA, 0, &work, 0);
+    int work_w = work.right - work.left;
+    int work_h = work.bottom - work.top;
+    if (work_w < 1024) work_w = 1920;
+    if (work_h < 600)  work_h = 1040;
+
+    int x = 0, y = 0, w = 0, h = 0;
+    if (_stricmp(buf, "left") == 0 || _stricmp(buf, "right") == 0) {
+        bool is_right = (_stricmp(buf, "right") == 0);
+        w = (work_w / 2) & ~1;
+        // Standard 5:4 landscape cap (e.g. 1280x1024 on 2560x1440, 960x768 on 1920x1080)
+        // so GTMF's 3D FOV & UI bars stay crisp and never distort into narrow portrait!
+        int max_h = ((w * 4) / 5) & ~1;
+        h = (work_h < max_h ? work_h : max_h) & ~1;
+        x = is_right ? (work.left + w) : work.left;
+        y = work.top + (work_h - h) / 2;
+    } else if (_stricmp(buf, "left_full") == 0 || _stricmp(buf, "right_full") == 0) {
+        bool is_right = (_stricmp(buf, "right_full") == 0);
+        w = (work_w / 2) & ~1;
+        h = work_h & ~1;
+        x = is_right ? (work.left + w) : work.left;
+        y = work.top;
+    } else if (sscanf(buf, "%d,%d,%d,%d", &x, &y, &w, &h) == 4) {
+        w &= ~1; h &= ~1;
+    }
+
+    if (w >= 640 && h >= 480) {
+        g_winpos_x = x; g_winpos_y = y; g_winpos_w = w; g_winpos_h = h;
+        g_winpos_rect = {x, y, x + w, y + h};
+        g_has_winpos.store(true);
+        LOG_INFO("Native Co-op split-window configured: (%d,%d) %dx%d from GTMF_COOP_WINPOS='%s' (work=%dx%d)",
+                 x, y, w, h, buf, work_w, work_h);
+    }
+}
+
+using GetMonitorInfoA_t      = BOOL(WINAPI*)(HMONITOR, LPMONITORINFO);
+using GetSystemMetrics_t     = int(WINAPI*)(int);
+using EnumDisplaySettingsA_t = BOOL(WINAPI*)(LPCSTR, DWORD, DEVMODEA*);
+using CreateWindowExA_t      = HWND(WINAPI*)(DWORD, LPCSTR, LPCSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
+using SetWindowPos_t         = BOOL(WINAPI*)(HWND, HWND, int, int, int, int, UINT);
+using MoveWindow_t           = BOOL(WINAPI*)(HWND, int, int, int, int, BOOL);
+using ClipCursor_t           = BOOL(WINAPI*)(const RECT*);
+using SetCursorPos_t         = BOOL(WINAPI*)(int, int);
+using GetAsyncKeyState_t     = SHORT(WINAPI*)(int);
+using GetKeyboardState_t     = BOOL(WINAPI*)(PBYTE);
+using GetRawInputData_t      = UINT(WINAPI*)(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
+using GetRawInputBuffer_t    = UINT(WINAPI*)(PRAWINPUT, PUINT, UINT);
+
+GetMonitorInfoA_t      g_orig_MainGetMonitorInfoA   = nullptr;
+GetSystemMetrics_t     g_orig_MainGetSystemMetrics  = nullptr;
+CreateWindowExA_t      g_orig_MainCreateWindowExA   = nullptr;
+SetWindowPos_t         g_orig_MainSetWindowPos      = nullptr;
+MoveWindow_t           g_orig_MainMoveWindow        = nullptr;
+GetAsyncKeyState_t     g_orig_MainGetAsyncKeyState  = nullptr;
+GetKeyboardState_t     g_orig_MainGetKeyboardState  = nullptr;
+
+GetMonitorInfoA_t      g_orig_RendGetMonitorInfoA   = nullptr;
+GetSystemMetrics_t     g_orig_RendGetSystemMetrics  = nullptr;
+EnumDisplaySettingsA_t g_orig_RendEnumDisplayA      = nullptr;
+SetWindowPos_t         g_orig_RendSetWindowPos      = nullptr;
+
+ClipCursor_t           g_orig_InputClipCursor       = nullptr;
+SetCursorPos_t         g_orig_InputSetCursorPos     = nullptr;
+GetAsyncKeyState_t     g_orig_InputGetAsyncKeyState = nullptr;
+GetRawInputData_t      g_orig_InputGetRawInputData  = nullptr;
+GetRawInputBuffer_t    g_orig_InputGetRawInputBuf   = nullptr;
+
+BOOL WINAPI Detour_GetMonitorInfoA_Impl(HMONITOR hm, LPMONITORINFO lpmi, GetMonitorInfoA_t orig) {
+    BOOL ok = orig ? orig(hm, lpmi) : ::GetMonitorInfoA(hm, lpmi);
+    if (ok && lpmi && g_has_winpos.load()) {
+        lpmi->rcMonitor = g_winpos_rect;
+        lpmi->rcWork    = g_winpos_rect;
+    }
+    return ok;
+}
+BOOL WINAPI Detour_MainGetMonitorInfoA(HMONITOR hm, LPMONITORINFO lpmi) {
+    return Detour_GetMonitorInfoA_Impl(hm, lpmi, g_orig_MainGetMonitorInfoA);
+}
+BOOL WINAPI Detour_RendGetMonitorInfoA(HMONITOR hm, LPMONITORINFO lpmi) {
+    return Detour_GetMonitorInfoA_Impl(hm, lpmi, g_orig_RendGetMonitorInfoA);
+}
+
+int WINAPI Detour_GetSystemMetrics_Impl(int nIndex, GetSystemMetrics_t orig) {
+    if (g_has_winpos.load()) {
+        switch (nIndex) {
+            case SM_CXSCREEN:
+            case SM_CXVIRTUALSCREEN: return g_winpos_w;
+            case SM_CYSCREEN:
+            case SM_CYVIRTUALSCREEN: return g_winpos_h;
+            case SM_XVIRTUALSCREEN:  return g_winpos_x;
+            case SM_YVIRTUALSCREEN:  return g_winpos_y;
+            default: break;
+        }
+    }
+    return orig ? orig(nIndex) : ::GetSystemMetrics(nIndex);
+}
+int WINAPI Detour_MainGetSystemMetrics(int nIndex) {
+    return Detour_GetSystemMetrics_Impl(nIndex, g_orig_MainGetSystemMetrics);
+}
+int WINAPI Detour_RendGetSystemMetrics(int nIndex) {
+    return Detour_GetSystemMetrics_Impl(nIndex, g_orig_RendGetSystemMetrics);
+}
+
+BOOL WINAPI Detour_RendEnumDisplaySettingsA(LPCSTR dev, DWORD mode, DEVMODEA* dm) {
+    BOOL ok = g_orig_RendEnumDisplayA ? g_orig_RendEnumDisplayA(dev, mode, dm) : ::EnumDisplaySettingsA(dev, mode, dm);
+    if (ok && dm && g_has_winpos.load() && mode == ENUM_CURRENT_SETTINGS) {
+        dm->dmPelsWidth  = static_cast<DWORD>(g_winpos_w);
+        dm->dmPelsHeight = static_cast<DWORD>(g_winpos_h);
+    }
+    return ok;
+}
+
+HWND WINAPI Detour_MainCreateWindowExA(DWORD ex, LPCSTR cls, LPCSTR title, DWORD style,
+                                       int x, int y, int w, int h, HWND parent, HMENU menu, HINSTANCE inst, LPVOID lp) {
+    bool is_main_win = (parent == nullptr && ((w >= 320 && h >= 200) || w == CW_USEDEFAULT));
+    if (is_main_win && g_has_winpos.load()) {
+        x = g_winpos_x; y = g_winpos_y; w = g_winpos_w; h = g_winpos_h;
+    }
+    HWND res = g_orig_MainCreateWindowExA
+        ? g_orig_MainCreateWindowExA(ex, cls, title, style, x, y, w, h, parent, menu, inst, lp)
+        : ::CreateWindowExA(ex, cls, title, style, x, y, w, h, parent, menu, inst, lp);
+    if (is_main_win && res) {
+        g_game_hwnd.store(res);
+        ensure_late_module_hooks();
+        overlay::on_main_hwnd_created(res);
+        LOG_INFO("Captured main game HWND=%p at CreateWindowExA (%d,%d) %dx%d style=0x%08lX", res, x, y, w, h, style);
+    }
+    return res;
+}
+
+BOOL WINAPI Detour_SetWindowPos_Impl(HWND hWnd, HWND ins, int x, int y, int cx, int cy, UINT flags, SetWindowPos_t orig) {
+    if (g_has_winpos.load() && hWnd && hWnd == g_game_hwnd.load() && !(flags & SWP_NOSIZE)) {
+        x = g_winpos_x; y = g_winpos_y; cx = g_winpos_w; cy = g_winpos_h;
+        flags &= ~SWP_NOMOVE;
+    }
+    return orig ? orig(hWnd, ins, x, y, cx, cy, flags) : ::SetWindowPos(hWnd, ins, x, y, cx, cy, flags);
+}
+BOOL WINAPI Detour_MainSetWindowPos(HWND hWnd, HWND ins, int x, int y, int cx, int cy, UINT flags) {
+    return Detour_SetWindowPos_Impl(hWnd, ins, x, y, cx, cy, flags, g_orig_MainSetWindowPos);
+}
+BOOL WINAPI Detour_RendSetWindowPos(HWND hWnd, HWND ins, int x, int y, int cx, int cy, UINT flags) {
+    return Detour_SetWindowPos_Impl(hWnd, ins, x, y, cx, cy, flags, g_orig_RendSetWindowPos);
+}
+
+BOOL WINAPI Detour_MainMoveWindow(HWND hWnd, int x, int y, int w, int h, BOOL repaint) {
+    if (g_has_winpos.load() && hWnd && hWnd == g_game_hwnd.load()) {
+        x = g_winpos_x; y = g_winpos_y; w = g_winpos_w; h = g_winpos_h;
+    }
+    return g_orig_MainMoveWindow ? g_orig_MainMoveWindow(hWnd, x, y, w, h, repaint) : ::MoveWindow(hWnd, x, y, w, h, repaint);
+}
+
+bool is_alt_ping_mouse_key(int vKey) {
+    if (vKey != VK_LBUTTON && vKey != VK_RBUTTON && vKey != VK_MBUTTON) return false;
+    return coop::LockstepManager::instance().is_lockstep_active() && ((::GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+}
+
+SHORT WINAPI Detour_MainGetAsyncKeyState(int vKey) {
+    if (!is_game_focused() || is_alt_ping_mouse_key(vKey)) return 0;
+    return g_orig_MainGetAsyncKeyState ? g_orig_MainGetAsyncKeyState(vKey) : ::GetAsyncKeyState(vKey);
+}
+
+BOOL WINAPI Detour_MainGetKeyboardState(PBYTE lpKeyState) {
+    if (!is_game_focused()) {
+        if (lpKeyState) memset(lpKeyState, 0, 256);
+        return TRUE;
+    }
+    return g_orig_MainGetKeyboardState ? g_orig_MainGetKeyboardState(lpKeyState) : ::GetKeyboardState(lpKeyState);
+}
+
+BOOL WINAPI Detour_InputClipCursor(const RECT* lpRect) {
+    // Never trap the cursor in 1-PC split-window mode, and never let an unfocused window clip/unclip!
+    if (g_has_winpos.load()) return TRUE;
+    if (!is_game_focused())  return TRUE;
+    return g_orig_InputClipCursor ? g_orig_InputClipCursor(lpRect) : ::ClipCursor(lpRect);
+}
+
+BOOL WINAPI Detour_InputSetCursorPos(int x, int y) {
+    if (!is_game_focused()) return TRUE;
+    return g_orig_InputSetCursorPos ? g_orig_InputSetCursorPos(x, y) : ::SetCursorPos(x, y);
+}
+
+SHORT WINAPI Detour_InputGetAsyncKeyState(int vKey) {
+    if (!is_game_focused() || is_alt_ping_mouse_key(vKey)) return 0;
+    return g_orig_InputGetAsyncKeyState ? g_orig_InputGetAsyncKeyState(vKey) : ::GetAsyncKeyState(vKey);
+}
+
+UINT WINAPI Detour_InputGetRawInputData(HRAWINPUT hRaw, UINT uiCmd, LPVOID pData, PUINT pcbSize, UINT cbHdr) {
+    if (!is_game_focused() && pData != nullptr) {
+        return static_cast<UINT>(-1);
+    }
+    UINT ret = g_orig_InputGetRawInputData
+        ? g_orig_InputGetRawInputData(hRaw, uiCmd, pData, pcbSize, cbHdr)
+        : ::GetRawInputData(hRaw, uiCmd, pData, pcbSize, cbHdr);
+    if (ret != static_cast<UINT>(-1) && pData != nullptr && uiCmd == RID_INPUT &&
+        coop::LockstepManager::instance().is_lockstep_active() &&
+        ((::GetAsyncKeyState(VK_MENU) & 0x8000) != 0)) {
+        auto* raw = reinterpret_cast<RAWINPUT*>(pData);
+        if (raw->header.dwType == RIM_TYPEMOUSE) {
+            raw->data.mouse.usButtonFlags &= ~(RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_LEFT_BUTTON_UP |
+                                               RI_MOUSE_RIGHT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_UP |
+                                               RI_MOUSE_MIDDLE_BUTTON_DOWN | RI_MOUSE_MIDDLE_BUTTON_UP);
+        }
+    }
+    return ret;
+}
+
+UINT WINAPI Detour_InputGetRawInputBuffer(PRAWINPUT pData, PUINT pcbSize, UINT cbHdr) {
+    if (!is_game_focused()) return 0;
+    return g_orig_InputGetRawInputBuf
+        ? g_orig_InputGetRawInputBuf(pData, pcbSize, cbHdr)
+        : ::GetRawInputBuffer(pData, pcbSize, cbHdr);
+}
+
+std::atomic<bool> g_basic_render_hooked{false};
+std::atomic<bool> g_basic_input_hooked{false};
 
 // IAT hook for adv_game!QueryPerformanceCounter:
 // adv_game.codelib uses QPC wall-clock budgets (e.g. 4.0ms time-slicer in i_divisions @ 0x11E152
@@ -1093,6 +1339,7 @@ void __fastcall Detour_SetBattleSeed(void* objman, uint32_t seed) {
     }
     coop::LockstepManager::instance().on_battle_seed_observed(seed);
     g_det_rand_state.store(seed ^ 0x9E3779B9u);
+    overlay::ensure_hwnd_subclassed_early();
     arm_outer_lockstep_if_ready();
     auto orig = reinterpret_cast<SetBattleSeed_t>(g_hk_set_seed.trampoline);
     orig(objman, seed);
@@ -1682,6 +1929,7 @@ bool install_all_hooks(bool& out_is_tacgame) {
     g_adv_game   = reinterpret_cast<uintptr_t>(h_game);
 
     out_is_tacgame = (h_interf != nullptr);
+    init_winpos_from_env(out_is_tacgame);
 
     LOG_INFO("Loaded modules: base_shell=%p base_main=%p adv_interf=%p adv_opgame=%p -> mode=%s",
              h_shell, h_main, h_interf, h_opgame, out_is_tacgame ? "TACGAME" : "OPGAME");
@@ -1704,15 +1952,37 @@ bool install_all_hooks(bool& out_is_tacgame) {
         }
     }
     if (h_main) {
+        hook_iat_entry(h_main, "USER32.dll", "CreateWindowExA",
+                       reinterpret_cast<void*>(&Detour_MainCreateWindowExA),
+                       reinterpret_cast<void**>(&g_orig_MainCreateWindowExA));
+        hook_iat_entry(h_main, "USER32.dll", "GetMonitorInfoA",
+                       reinterpret_cast<void*>(&Detour_MainGetMonitorInfoA),
+                       reinterpret_cast<void**>(&g_orig_MainGetMonitorInfoA));
+        hook_iat_entry(h_main, "USER32.dll", "GetSystemMetrics",
+                       reinterpret_cast<void*>(&Detour_MainGetSystemMetrics),
+                       reinterpret_cast<void**>(&g_orig_MainGetSystemMetrics));
         hook_iat_entry(h_main, "USER32.dll", "GetForegroundWindow",
                        reinterpret_cast<void*>(&Detour_MainGetForegroundWindow),
                        reinterpret_cast<void**>(&g_orig_GetForegroundWindow));
+        hook_iat_entry(h_main, "USER32.dll", "SetWindowPos",
+                       reinterpret_cast<void*>(&Detour_MainSetWindowPos),
+                       reinterpret_cast<void**>(&g_orig_MainSetWindowPos));
+        hook_iat_entry(h_main, "USER32.dll", "MoveWindow",
+                       reinterpret_cast<void*>(&Detour_MainMoveWindow),
+                       reinterpret_cast<void**>(&g_orig_MainMoveWindow));
+        hook_iat_entry(h_main, "USER32.dll", "GetAsyncKeyState",
+                       reinterpret_cast<void*>(&Detour_MainGetAsyncKeyState),
+                       reinterpret_cast<void**>(&g_orig_MainGetAsyncKeyState));
+        hook_iat_entry(h_main, "USER32.dll", "GetKeyboardState",
+                       reinterpret_cast<void*>(&Detour_MainGetKeyboardState),
+                       reinterpret_cast<void**>(&g_orig_MainGetKeyboardState));
         if (out_is_tacgame) {
             hook_iat_entry(h_main, "KERNEL32.dll", "QueryPerformanceCounter",
                            reinterpret_cast<void*>(&Detour_BaseMainQPC),
                            reinterpret_cast<void**>(&g_orig_BaseMainQPC));
         }
     }
+    ensure_late_module_hooks();
     if (h_physic && out_is_tacgame) {
         if (coop::LockstepManager::instance().get_hud_snapshot().bridge_connected) {
             apply_physic_ptrhash_patches(reinterpret_cast<uintptr_t>(h_physic));
@@ -1825,8 +2095,60 @@ void remove_all_hooks() {
     hook::remove_inline(g_hk_threadpool_init);
 }
 
+void ensure_late_module_hooks() {
+    if (!g_basic_render_hooked.load()) {
+        if (HMODULE h_rend = GetModuleHandleA("basic_render.codelib")) {
+            if (!g_basic_render_hooked.exchange(true)) {
+                hook_iat_entry(h_rend, "USER32.dll", "GetMonitorInfoA",
+                               reinterpret_cast<void*>(&Detour_RendGetMonitorInfoA),
+                               reinterpret_cast<void**>(&g_orig_RendGetMonitorInfoA));
+                hook_iat_entry(h_rend, "USER32.dll", "GetSystemMetrics",
+                               reinterpret_cast<void*>(&Detour_RendGetSystemMetrics),
+                               reinterpret_cast<void**>(&g_orig_RendGetSystemMetrics));
+                hook_iat_entry(h_rend, "USER32.dll", "EnumDisplaySettingsA",
+                               reinterpret_cast<void*>(&Detour_RendEnumDisplaySettingsA),
+                               reinterpret_cast<void**>(&g_orig_RendEnumDisplayA));
+                hook_iat_entry(h_rend, "USER32.dll", "SetWindowPos",
+                               reinterpret_cast<void*>(&Detour_RendSetWindowPos),
+                               reinterpret_cast<void**>(&g_orig_RendSetWindowPos));
+                LOG_INFO("Hooked basic_render.codelib native window/monitor IAT");
+            }
+        }
+    }
+    if (!g_basic_input_hooked.load()) {
+        if (HMODULE h_inp = GetModuleHandleA("basic_input.codelib")) {
+            if (!g_basic_input_hooked.exchange(true)) {
+                hook_iat_entry(h_inp, "USER32.dll", "ClipCursor",
+                               reinterpret_cast<void*>(&Detour_InputClipCursor),
+                               reinterpret_cast<void**>(&g_orig_InputClipCursor));
+                hook_iat_entry(h_inp, "USER32.dll", "SetCursorPos",
+                               reinterpret_cast<void*>(&Detour_InputSetCursorPos),
+                               reinterpret_cast<void**>(&g_orig_InputSetCursorPos));
+                hook_iat_entry(h_inp, "USER32.dll", "GetAsyncKeyState",
+                               reinterpret_cast<void*>(&Detour_InputGetAsyncKeyState),
+                               reinterpret_cast<void**>(&g_orig_InputGetAsyncKeyState));
+                hook_iat_entry(h_inp, "USER32.dll", "GetRawInputData",
+                               reinterpret_cast<void*>(&Detour_InputGetRawInputData),
+                               reinterpret_cast<void**>(&g_orig_InputGetRawInputData));
+                hook_iat_entry(h_inp, "USER32.dll", "GetRawInputBuffer",
+                               reinterpret_cast<void*>(&Detour_InputGetRawInputBuffer),
+                               reinterpret_cast<void**>(&g_orig_InputGetRawInputBuf));
+                LOG_INFO("Hooked basic_input.codelib focus-gated input & ClipCursor IAT");
+            }
+        }
+    }
+}
+
 void set_game_hwnd(void* hwnd) {
     g_game_hwnd.store(static_cast<HWND>(hwnd));
+}
+
+void* get_real_foreground_window() {
+    return static_cast<void*>(get_real_fg_hwnd());
+}
+
+bool is_split_window_mode() {
+    return g_has_winpos.load();
 }
 
 bool get_diegetic_scene(DiegeticScene& out) {

@@ -81,9 +81,12 @@ struct DiegeticScene {
 };
 
 bool install_all_hooks(bool& out_is_tacgame);
+void ensure_late_module_hooks();
 void remove_all_hooks();
 void poll_background_actions();
 void set_game_hwnd(void* hwnd);
+void* get_real_foreground_window();
+bool is_split_window_mode();
 bool get_diegetic_scene(DiegeticScene& out);
 
 } // namespace gtmf::engine

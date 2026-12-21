@@ -28,14 +28,15 @@ void bootstrap_worker() {
     LOG_INFO("GTMF Co-op Mod loaded (PID=%lu, slot=%d)", GetCurrentProcessId(), slot);
 
     // Wait up to 20s for GRAVITECH3 codelibs to finish loading (tacgame, opgame, OR qbattle!)
-    for (int i = 0; i < 400 && g_running.load(); ++i) {
+    // Fast 5ms polling ensures hooks install ~100ms BEFORE i_window creates the HWND & D3D11 depth buffer!
+    for (int i = 0; i < 4000 && g_running.load(); ++i) {
         if (GetModuleHandleA("base_main.codelib") &&
             (GetModuleHandleA("adv_interf.codelib") ||
              GetModuleHandleA("adv_opgame.codelib") ||
              GetModuleHandleA("adv_qbattle.codelib"))) {
             break;
         }
-        Sleep(50);
+        Sleep(5);
     }
     if (!g_running.load()) return;
 
@@ -56,17 +57,19 @@ void bootstrap_worker() {
     gtmf::overlay::ensure_hwnd_subclassed_early();
 
     // Wait briefly for d3d11.dll before hooking SwapChain::Present
-    for (int i = 0; i < 100 && g_running.load(); ++i) {
+    for (int i = 0; i < 200 && g_running.load(); ++i) {
+        gtmf::engine::ensure_late_module_hooks();
         gtmf::overlay::ensure_hwnd_subclassed_early();
         if (GetModuleHandleA("d3d11.dll")) {
             Sleep(250);
             gtmf::overlay::init();
             break;
         }
-        Sleep(100);
+        Sleep(25);
     }
 
     while (g_running.load()) {
+        gtmf::engine::ensure_late_module_hooks();
         gtmf::overlay::ensure_hwnd_subclassed_early();
         gtmf::engine::poll_background_actions();
         Sleep(50);

@@ -5,6 +5,7 @@
 #include "../common/log.h"
 
 #include <windows.h>
+#include <commctrl.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <d3dcompiler.h>
@@ -16,6 +17,7 @@
 #include <atomic>
 #include <mutex>
 
+#pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
@@ -105,49 +107,73 @@ bool                    g_speed_prev = false;
 bool                    g_user_toggled_hud = false;
 uint16_t                g_speed_idx = 1; // 0=50, 1=100, 2=200
 
+constexpr UINT_PTR COOP_SUBCLASS_ID = 0x47544D50ULL;
+
 HWND                    g_subclassed_hwnd = nullptr;
-WNDPROC                 g_orig_wndproc = nullptr;
-bool                    g_winpos_applied = false;
 std::mutex              g_hwnd_mtx;
 
-LRESULT CALLBACK Detour_GameWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    // Keep simulation & rendering alive when unfocused/alt-tabbed in Co-op!
+LRESULT CALLBACK Detour_GameSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR uid, DWORD_PTR) {
+    thread_local int tl_depth = 0;
+    if (tl_depth > 12) {
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+    struct DepthGuard {
+        int& d;
+        DepthGuard(int& v) : d(v) { ++d; }
+        ~DepthGuard() { --d; }
+    } guard(tl_depth);
+
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, &Detour_GameSubclassProc, uid);
+        std::lock_guard<std::mutex> lk(g_hwnd_mtx);
+        if (g_subclassed_hwnd == hwnd) g_subclassed_hwnd = nullptr;
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+
+    // Keep simulation & rendering alive when unfocused/alt-tabbed in Co-op,
+    // drop background WM_INPUT so only the focused window takes player input,
+    // and swallow Alt+Mouse clicks used for Co-op Tactical Pings so they never
+    // accidentally move/deselect units or trigger local deployment actions!
     auto snap = coop::LockstepManager::instance().get_hud_snapshot();
     if (snap.bridge_connected) {
         if (msg == WM_ACTIVATEAPP && wp == FALSE) return 0;
         if (msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE) return 0;
-    }
-    return CallWindowProcA(g_orig_wndproc, hwnd, msg, wp, lp);
-}
-
-void ensure_window_hooks(HWND hwnd, bool allow_winpos) {
-    if (!hwnd || !IsWindow(hwnd)) return;
-    std::lock_guard<std::mutex> lk(g_hwnd_mtx);
-    engine::set_game_hwnd(hwnd);
-    if (g_subclassed_hwnd != hwnd) {
-        g_orig_wndproc = reinterpret_cast<WNDPROC>(
-            SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&Detour_GameWndProc)));
-        g_subclassed_hwnd = hwnd;
-        LOG_INFO("Subclassed game HWND=%p to prevent unfocused pause in Co-op", hwnd);
-        // If another window already stole focus during startup before we subclassed,
-        // wake up the engine's activation flag without stealing desktop foreground focus!
-        auto snap = coop::LockstepManager::instance().get_hud_snapshot();
-        if (snap.bridge_connected && GetForegroundWindow() != hwnd) {
-            PostMessageA(hwnd, WM_ACTIVATEAPP, TRUE, 0);
+        if (msg == WM_INPUT && engine::get_real_foreground_window() != hwnd) return 0;
+        if (snap.lockstep_active && (GetKeyState(VK_MENU) & 0x8000) != 0) {
+            switch (msg) {
+                case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
+                case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK:
+                case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK:
+                    return 0;
+                default: break;
+            }
         }
     }
-    // Only apply GTMF_COOP_WINPOS inside tacgame once D3D11 Present is live (never resize opgame menu mid-init!)
-    if (allow_winpos && !g_winpos_applied && GetModuleHandleA("adv_interf.codelib") != nullptr) {
-        g_winpos_applied = true;
-        char buf[64] = {};
-        if (GetEnvironmentVariableA("GTMF_COOP_WINPOS", buf, sizeof(buf)) > 0) {
-            int x = 0, y = 0, w = 1280, h = 720;
-            if (sscanf(buf, "%d,%d,%d,%d", &x, &y, &w, &h) == 4 && w >= 640 && h >= 480) {
-                LONG style = GetWindowLongA(hwnd, GWL_STYLE);
-                style = (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP | WS_VISIBLE | WS_BORDER;
-                SetWindowLongA(hwnd, GWL_STYLE, style);
-                SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE);
-                LOG_INFO("Applied GTMF_COOP_WINPOS=%d,%d,%d,%d to HWND=%p", x, y, w, h, hwnd);
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+void ensure_window_hooks(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    engine::set_game_hwnd(hwnd);
+
+    // SetWindowSubclass is ONLY thread-safe on the thread that owns hwnd (main UI thread)!
+    // Calling SetWindowLongPtrA from a worker thread or mixing ANSI/Unicode thunks with
+    // Steam Overlay (gameoverlayrenderer64.dll) causes a 0xC00000FD stack overflow.
+    DWORD owner_tid = GetWindowThreadProcessId(hwnd, nullptr);
+    if (owner_tid != GetCurrentThreadId()) return;
+
+    std::lock_guard<std::mutex> lk(g_hwnd_mtx);
+    if (g_subclassed_hwnd != hwnd) {
+        if (g_subclassed_hwnd && IsWindow(g_subclassed_hwnd) &&
+            GetWindowThreadProcessId(g_subclassed_hwnd, nullptr) == GetCurrentThreadId()) {
+            RemoveWindowSubclass(g_subclassed_hwnd, &Detour_GameSubclassProc, COOP_SUBCLASS_ID);
+        }
+        if (SetWindowSubclass(hwnd, &Detour_GameSubclassProc, COOP_SUBCLASS_ID, 0)) {
+            g_subclassed_hwnd = hwnd;
+            LOG_INFO("Installed overlay-safe SetWindowSubclass on HWND=%p (TID=%lu)", hwnd, owner_tid);
+            auto snap = coop::LockstepManager::instance().get_hud_snapshot();
+            if (snap.bridge_connected && engine::get_real_foreground_window() != hwnd) {
+                PostMessageA(hwnd, WM_ACTIVATEAPP, TRUE, 0);
             }
         }
     }
@@ -630,7 +656,7 @@ void render_diegetic_markers(const coop::HudSnapshot& snap, float sw, float sh) 
 
 void poll_hotkeys(const coop::HudSnapshot& snap) {
     // Only process hotkeys for the currently focused window (critical for 1-PC 2-instance testing!)
-    if (g_subclassed_hwnd && GetForegroundWindow() != g_subclassed_hwnd) {
+    if (g_subclassed_hwnd && engine::get_real_foreground_window() != g_subclassed_hwnd) {
         g_f8_prev = g_f9_prev = g_f10_prev = g_speed_prev = false;
         return;
     }
@@ -669,7 +695,7 @@ void poll_hotkeys(const coop::HudSnapshot& snap) {
 void render_hud(IDXGISwapChain* sc) {
     DXGI_SWAP_CHAIN_DESC desc{};
     sc->GetDesc(&desc);
-    ensure_window_hooks(desc.OutputWindow, true);
+    ensure_window_hooks(desc.OutputWindow);
     auto snap = coop::LockstepManager::instance().get_hud_snapshot();
     poll_hotkeys(snap);
     if (!g_visible.load()) return;
@@ -684,6 +710,20 @@ void render_hud(IDXGISwapChain* sc) {
     bool show_deploy_bar = snap.lockstep_active && !snap.battle_started && !snap.desync_detected;
 
     g_verts.clear();
+    // In 1-PC split-window mode, draw a crisp 3px focus border so it is unmistakable which side has input!
+    if (engine::is_split_window_mode() && snap.bridge_connected) {
+        bool focused = (engine::get_real_foreground_window() == desc.OutputWindow);
+        float fr = 0.28f, fg = 0.30f, fb = 0.28f, fa = 0.45f;
+        float bt = focused ? 3.0f : 1.5f;
+        if (focused) {
+            role_color(snap.is_host ? 0 : 1, fr, fg, fb);
+            fa = 0.92f;
+        }
+        push_rect(0.0f, 0.0f, sw, bt, fr, fg, fb, fa, sw, sh);
+        push_rect(0.0f, sh - bt, sw, bt, fr, fg, fb, fa, sw, sh);
+        push_rect(0.0f, 0.0f, bt, sh, fr, fg, fb, fa, sw, sh);
+        push_rect(sw - bt, 0.0f, bt, sh, fr, fg, fb, fa, sw, sh);
+    }
     // Draw diegetic 3D / 2D tactical co-op markers underneath the top-left status card
     render_diegetic_markers(snap, sw, sh);
 
@@ -900,11 +940,23 @@ void ensure_hwnd_subclassed_early() {
         return TRUE;
     }, reinterpret_cast<LPARAM>(&ctx));
     if (ctx.found) {
-        ensure_window_hooks(ctx.found, false);
+        ensure_window_hooks(ctx.found);
     }
 }
 
+void on_main_hwnd_created(void* hwnd) {
+    ensure_window_hooks(static_cast<HWND>(hwnd));
+}
+
 void shutdown() {
+    {
+        std::lock_guard<std::mutex> lk(g_hwnd_mtx);
+        if (g_subclassed_hwnd && IsWindow(g_subclassed_hwnd) &&
+            GetWindowThreadProcessId(g_subclassed_hwnd, nullptr) == GetCurrentThreadId()) {
+            RemoveWindowSubclass(g_subclassed_hwnd, &Detour_GameSubclassProc, COOP_SUBCLASS_ID);
+            g_subclassed_hwnd = nullptr;
+        }
+    }
     release_all_d3d();
 }
 
