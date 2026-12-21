@@ -6,11 +6,13 @@ namespace gtmf::engine {
 // Verified RVAs for GRAVITECH3 ver. 6.00 (Build Sep 20 2024 16:43:17 final release, x64)
 namespace rva {
     // base_shell.codelib
+    constexpr uintptr_t SHELL_THREADPOOL_INIT     = 0x0AD00; // stolen = 15 bytes (edx = num_threads)
     constexpr uintptr_t SHELL_SET_BATTLE_SEED     = 0x19A50; // stolen = 15 bytes
 
     // base_main.codelib
     constexpr uintptr_t MAIN_GET_TRACK_STATE      = 0x08470; // TrackState* ()
     constexpr uintptr_t MAIN_CTRLTIMER_TICK       = 0x093B0; // stolen = 14 bytes
+    constexpr uintptr_t MAIN_READ_TRACK_FRAME     = 0x1ABF0; // stolen = 16 bytes (DT3 outer frame_dt pump!)
     constexpr uintptr_t MAIN_CTRLTIMER_VTABLE     = 0x3BA48;
     constexpr size_t    CTRLTIMER_VT_SET_SPEED    = 0x18;
     constexpr size_t    CTRLTIMER_VT_SET_PAUSED   = 0x28;
@@ -19,7 +21,13 @@ namespace rva {
 
     // i_objman vtable
     constexpr size_t    OBJMAN_VT_SIM_TICK_MARK   = 0x220; // uint32_t (this, bool is_begin, double sim_time)
+    constexpr size_t    OBJMAN_VT_DT1_LOG         = 0x228; // void (this, const char* msg)
     constexpr size_t    OBJMAN_OFF_DT1_ENABLED    = 0x25DC;
+
+    // adv_game.codelib
+    constexpr uintptr_t GAME_ANIMCH_UPDATE        = 0x10C7A0; // stolen = 16 bytes (zero camera LOD pose period)
+    constexpr uintptr_t GAME_AIMAP_THREAD_PROC    = 0x116C70; // _beginthreadex -> 0 forces sync main-thread fallback
+    constexpr uintptr_t GAME_PATH_THREAD_ENTRY    = 0x169270; // captures PathManager* for CS lock + turn drain
 
     // adv_interf.codelib
     constexpr uintptr_t INTERF_ISSUE_BG_ORDER     = 0x13FA0; // stolen = 16 bytes
