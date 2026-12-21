@@ -34,5 +34,5 @@ start "" starter_x64.exe
 echo.
 echo Wait for your partner's Bridge to connect, then start any Quick Battle or Campaign battle.
 echo Your partner will automatically receive the battle and join in lockstep!
-echo Hotkeys: F8 = Deploy Ready | F9 = Toggle HUD | F10 = Co-op Pause | Ctrl+F10 = Co-op Speed
+echo Hotkeys: F8 = Deploy Ready ^| F9 = Toggle HUD ^| F10 = Co-op Pause ^| Ctrl+F10 = Co-op Speed
 pause

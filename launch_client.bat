@@ -30,7 +30,7 @@ echo Connecting to Host %HOST_IP%:27055 (delay=%DELAY%)...
 echo Leave this window open -- Graviteam Tactics will launch automatically
 echo as soon as the Host starts a Quick Battle or Campaign battle!
 echo.
-echo Hotkeys: F8 = Deploy Ready | F9 = Toggle HUD | F10 = Co-op Pause | Ctrl+F10 = Co-op Speed
+echo Hotkeys: F8 = Deploy Ready ^| F9 = Toggle HUD ^| F10 = Co-op Pause ^| Ctrl+F10 = Co-op Speed
 echo.
 gtmf_coop_bridge.exe --join %HOST_IP% --port 27055 --slot 0 --name "%NAME%" --delay %DELAY%
 pause

@@ -84,7 +84,7 @@ void IpcClient::io_loop() {
             0, nullptr, OPEN_EXISTING, 0, nullptr);
 
         if (h == INVALID_HANDLE_VALUE) {
-            Sleep(250);
+            Sleep(25);
             continue;
         }
 

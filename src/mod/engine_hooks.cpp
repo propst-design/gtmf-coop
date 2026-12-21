@@ -637,10 +637,16 @@ using CreateProcessA_t = BOOL(WINAPI*)(LPCSTR, LPSTR, LPSECURITY_ATTRIBUTES, LPS
 CreateProcessA_t g_orig_CreateProcessA = nullptr;
 std::string g_last_tac_cmdline;
 
-// IAT hook for base_main!GetForegroundWindow (keeps sim ticking when unfocused/alt-tabbed in Co-op!)
+// IAT hook for base_main!GetForegroundWindow & GetFocus (keeps sim & rendering alive when unfocused in Co-op!)
 using GetForegroundWindow_t = HWND(WINAPI*)();
 GetForegroundWindow_t g_orig_GetForegroundWindow = nullptr;
+GetForegroundWindow_t g_orig_MainGetFocus        = nullptr;
 std::atomic<HWND> g_game_hwnd{nullptr};
+std::atomic<bool> g_is_coop_env{false};
+
+bool is_coop_keepalive_active() {
+    return g_is_coop_env.load() || coop::LockstepManager::instance().get_hud_snapshot().bridge_connected;
+}
 
 HWND get_real_fg_hwnd() {
     return g_orig_GetForegroundWindow ? g_orig_GetForegroundWindow() : ::GetForegroundWindow();
@@ -654,11 +660,18 @@ bool is_game_focused() {
 
 HWND WINAPI Detour_MainGetForegroundWindow() {
     HWND h = g_game_hwnd.load();
-    auto snap = coop::LockstepManager::instance().get_hud_snapshot();
-    if (h && snap.bridge_connected) {
+    if (h && is_coop_keepalive_active()) {
         return h;
     }
     return get_real_fg_hwnd();
+}
+
+HWND WINAPI Detour_MainGetFocus() {
+    HWND h = g_game_hwnd.load();
+    if (h && is_coop_keepalive_active()) {
+        return h;
+    }
+    return g_orig_MainGetFocus ? g_orig_MainGetFocus() : ::GetFocus();
 }
 
 // =========================================================================
@@ -675,6 +688,8 @@ int               g_winpos_x = 0, g_winpos_y = 0, g_winpos_w = 1280, g_winpos_h 
 void init_winpos_from_env(bool is_tacgame) {
     g_is_tacgame.store(is_tacgame);
     g_has_winpos.store(false);
+    char slot_env[32] = {};
+    g_is_coop_env.store(GetEnvironmentVariableA("GTMF_COOP_SLOT", slot_env, sizeof(slot_env)) > 0);
     if (!is_tacgame) return;
     char buf[64] = {};
     if (GetEnvironmentVariableA("GTMF_COOP_WINPOS", buf, sizeof(buf)) == 0 || !buf[0]) return;
@@ -811,9 +826,10 @@ bool should_swallow_alt_ping_msg(UINT msg) {
 
 // Steam-Overlay-safe class WndProc wrapper installed at RegisterClassExA time (zero GWLP_WNDPROC mutation!)
 LRESULT CALLBACK Detour_GameClassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (g_is_tacgame.load() && coop::LockstepManager::instance().get_hud_snapshot().bridge_connected) {
+    if (g_is_tacgame.load() && is_coop_keepalive_active()) {
         if (msg == WM_ACTIVATEAPP && wp == FALSE) return 0;
         if (msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE) return 0;
+        if (msg == WM_KILLFOCUS) return 0;
         if (msg == WM_INPUT && get_real_fg_hwnd() != hwnd) return 0;
         if (should_swallow_alt_ping_msg(msg)) return 0;
     }
@@ -859,6 +875,11 @@ HWND WINAPI Detour_MainCreateWindowExA(DWORD ex, LPCSTR cls, LPCSTR title, DWORD
     if (is_main_win && res) {
         g_game_hwnd.store(res);
         ensure_late_module_hooks();
+        // If another window (e.g. second 1-PC instance) currently holds foreground focus at startup,
+        // immediately mark i_window active so loading & rendering run at full speed without needing a click!
+        if (g_is_tacgame.load() && is_coop_keepalive_active()) {
+            PostMessageA(res, WM_ACTIVATEAPP, TRUE, 0);
+        }
         LOG_INFO("Captured main game HWND=%p at CreateWindowExA (%d,%d) %dx%d style=0x%08lX", res, x, y, w, h, style);
     }
     return res;
@@ -2026,6 +2047,9 @@ bool install_all_hooks(bool& out_is_tacgame) {
         hook_iat_entry(h_main, "USER32.dll", "GetForegroundWindow",
                        reinterpret_cast<void*>(&Detour_MainGetForegroundWindow),
                        reinterpret_cast<void**>(&g_orig_GetForegroundWindow));
+        hook_iat_entry(h_main, "USER32.dll", "GetFocus",
+                       reinterpret_cast<void*>(&Detour_MainGetFocus),
+                       reinterpret_cast<void**>(&g_orig_MainGetFocus));
         hook_iat_entry(h_main, "USER32.dll", "SetWindowPos",
                        reinterpret_cast<void*>(&Detour_MainSetWindowPos),
                        reinterpret_cast<void**>(&g_orig_MainSetWindowPos));

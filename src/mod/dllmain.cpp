@@ -43,14 +43,16 @@ void bootstrap_worker() {
     bool is_tacgame = (GetModuleHandleA("adv_interf.codelib") != nullptr);
     // Start IPC client first so bridge_connected is already true before ThreadPoolInit / SetBattleSeed
     gtmf::coop::LockstepManager::instance().init(slot, is_tacgame);
-    // If a Co-op bridge pipe is listening, give IpcClient up to 300ms to attach before installing hooks
+    // If launched in Co-op (GTMF_COOP_SLOT set or bridge pipe already listening), wait cleanly
+    // for IpcClient to attach before installing hooks & applying determinism patches!
     {
+        char env_slot[32] = {};
+        bool coop_env = (GetEnvironmentVariableA("GTMF_COOP_SLOT", env_slot, sizeof(env_slot)) > 0);
         char pipe_name[128];
         snprintf(pipe_name, sizeof(pipe_name), "\\\\.\\pipe\\gtmf_coop_%d", slot);
-        if (WaitNamedPipeA(pipe_name, 0) || GetLastError() == ERROR_SEM_TIMEOUT) {
-            for (int w = 0; w < 30 && !gtmf::coop::LockstepManager::instance().get_hud_snapshot().bridge_connected; ++w) {
-                Sleep(10);
-            }
+        int max_wait_iters = coop_env ? 200 : ((WaitNamedPipeA(pipe_name, 0) || GetLastError() == ERROR_SEM_TIMEOUT) ? 40 : 0);
+        for (int w = 0; w < max_wait_iters && !gtmf::coop::LockstepManager::instance().get_hud_snapshot().bridge_connected; ++w) {
+            Sleep(15);
         }
     }
     gtmf::engine::install_all_hooks(is_tacgame);
