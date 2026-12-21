@@ -85,6 +85,7 @@ void apply_physic_ptrhash_patches(uintptr_t base) {
     if (!base) return;
     g_adv_physic = base;
     for (auto& p : g_physic_ptrhash_patches) {
+        if (p.applied) continue;
         uint8_t* dst = reinterpret_cast<uint8_t*>(base + p.rva);
         if (memcmp(dst, p.expected, p.len) != 0) {
             LOG_WARN("Skipped code patch %s (byte mismatch)", p.label);
@@ -518,8 +519,8 @@ static void update_diegetic_coop_scene(void* intereff, HWND hwnd) {
                  sel_count, sel_count ? sel_handles[0] : 0u, uok ? 1 : 0, upos[0], upos[1], upos[2]);
     }
 
-    // Poll diegetic ping & platoon-claim hotkeys ONLY when this game window is focused!
-    if (hwnd && get_real_fg_hwnd() == hwnd) {
+    // Poll diegetic ping & platoon-claim hotkeys ONLY when this game window is focused and menu is closed!
+    if (hwnd && get_real_fg_hwnd() == hwnd && !overlay::is_menu_open()) {
         bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
         bool lmb = alt && ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
         bool rmb = alt && ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
@@ -826,12 +827,19 @@ bool should_swallow_alt_ping_msg(UINT msg) {
 
 // Steam-Overlay-safe class WndProc wrapper installed at RegisterClassExA time (zero GWLP_WNDPROC mutation!)
 LRESULT CALLBACK Detour_GameClassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    // Route mouse/keyboard events to the in-game Co-op Menu & clickable HUD buttons first!
+    if (overlay::handle_wnd_msg(hwnd, msg, static_cast<uintptr_t>(wp), static_cast<intptr_t>(lp))) {
+        return 0;
+    }
     if (g_is_tacgame.load() && is_coop_keepalive_active()) {
         if (msg == WM_ACTIVATEAPP && wp == FALSE) return 0;
         if (msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE) return 0;
         if (msg == WM_KILLFOCUS) return 0;
         if (msg == WM_INPUT && get_real_fg_hwnd() != hwnd) return 0;
         if (should_swallow_alt_ping_msg(msg)) return 0;
+    }
+    if (overlay::is_menu_open() && msg == WM_INPUT) {
+        return 0;
     }
     if (g_orig_game_class_wndproc) {
         return g_orig_game_class_wndproc(hwnd, msg, wp, lp);
@@ -856,6 +864,10 @@ ATOM WINAPI Detour_MainRegisterClassExA(const WNDCLASSEXA* lpWndClass) {
 }
 
 LRESULT WINAPI Detour_MainDispatchMessageA(const MSG* lpMsg) {
+    if (lpMsg && overlay::is_menu_open()) {
+        // Ensure WM_CHAR / WM_KEYDOWN / mouse clicks reach our menu cleanly, never raw input!
+        if (lpMsg->message == WM_INPUT) return 0;
+    }
     if (lpMsg && g_is_tacgame.load() && coop::LockstepManager::instance().get_hud_snapshot().bridge_connected) {
         if (lpMsg->message == WM_INPUT && lpMsg->hwnd && get_real_fg_hwnd() != lpMsg->hwnd) return 0;
         if (should_swallow_alt_ping_msg(lpMsg->message)) return 0;
@@ -912,12 +924,12 @@ bool is_alt_ping_mouse_key(int vKey) {
 }
 
 SHORT WINAPI Detour_MainGetAsyncKeyState(int vKey) {
-    if (!is_game_focused() || is_alt_ping_mouse_key(vKey)) return 0;
+    if (!is_game_focused() || overlay::is_menu_open() || is_alt_ping_mouse_key(vKey)) return 0;
     return g_orig_MainGetAsyncKeyState ? g_orig_MainGetAsyncKeyState(vKey) : ::GetAsyncKeyState(vKey);
 }
 
 BOOL WINAPI Detour_MainGetKeyboardState(PBYTE lpKeyState) {
-    if (!is_game_focused()) {
+    if (!is_game_focused() || overlay::is_menu_open()) {
         if (lpKeyState) memset(lpKeyState, 0, 256);
         return TRUE;
     }
@@ -925,24 +937,24 @@ BOOL WINAPI Detour_MainGetKeyboardState(PBYTE lpKeyState) {
 }
 
 BOOL WINAPI Detour_InputClipCursor(const RECT* lpRect) {
-    // Never trap the cursor in 1-PC split-window mode, and never let an unfocused window clip/unclip!
-    if (g_has_winpos.load()) return TRUE;
+    // Never trap the cursor in 1-PC split-window mode, while Co-op menu is open, or when unfocused!
+    if (g_has_winpos.load() || overlay::is_menu_open()) return TRUE;
     if (!is_game_focused())  return TRUE;
     return g_orig_InputClipCursor ? g_orig_InputClipCursor(lpRect) : ::ClipCursor(lpRect);
 }
 
 BOOL WINAPI Detour_InputSetCursorPos(int x, int y) {
-    if (!is_game_focused()) return TRUE;
+    if (!is_game_focused() || overlay::is_menu_open()) return TRUE;
     return g_orig_InputSetCursorPos ? g_orig_InputSetCursorPos(x, y) : ::SetCursorPos(x, y);
 }
 
 SHORT WINAPI Detour_InputGetAsyncKeyState(int vKey) {
-    if (!is_game_focused() || is_alt_ping_mouse_key(vKey)) return 0;
+    if (!is_game_focused() || overlay::is_menu_open() || is_alt_ping_mouse_key(vKey)) return 0;
     return g_orig_InputGetAsyncKeyState ? g_orig_InputGetAsyncKeyState(vKey) : ::GetAsyncKeyState(vKey);
 }
 
 UINT WINAPI Detour_InputGetRawInputData(HRAWINPUT hRaw, UINT uiCmd, LPVOID pData, PUINT pcbSize, UINT cbHdr) {
-    if (!is_game_focused() && pData != nullptr) {
+    if ((!is_game_focused() || overlay::is_menu_open()) && pData != nullptr) {
         return static_cast<UINT>(-1);
     }
     UINT ret = g_orig_InputGetRawInputData
@@ -962,7 +974,7 @@ UINT WINAPI Detour_InputGetRawInputData(HRAWINPUT hRaw, UINT uiCmd, LPVOID pData
 }
 
 UINT WINAPI Detour_InputGetRawInputBuffer(PRAWINPUT pData, PUINT pcbSize, UINT cbHdr) {
-    if (!is_game_focused()) return 0;
+    if (!is_game_focused() || overlay::is_menu_open()) return 0;
     return g_orig_InputGetRawInputBuf
         ? g_orig_InputGetRawInputBuf(pData, pcbSize, cbHdr)
         : ::GetRawInputBuffer(pData, pcbSize, cbHdr);
@@ -1384,7 +1396,17 @@ void ensure_tactics_vt_hooked(void* intereff) {
 
 void __fastcall Detour_ThreadPoolInit(void* pool, uint32_t num_threads) {
     auto orig = reinterpret_cast<ThreadPoolInit_t>(g_hk_threadpool_init.trampoline);
+    // If launched via Co-op launcher (GTMF_COOP_SLOT set), give bridge pipe up to 1.5s to finish attaching
+    if (g_is_tacgame.load() && g_is_coop_env.load() &&
+        !coop::LockstepManager::instance().get_hud_snapshot().bridge_connected) {
+        for (int w = 0; w < 60 && !coop::LockstepManager::instance().get_hud_snapshot().bridge_connected; ++w) {
+            Sleep(25);
+        }
+    }
     if (g_is_tacgame.load() && coop::LockstepManager::instance().get_hud_snapshot().bridge_connected) {
+        if (HMODULE h_physic = GetModuleHandleA("adv_physic.codelib")) {
+            apply_physic_ptrhash_patches(reinterpret_cast<uintptr_t>(h_physic));
+        }
         LOG_INFO("ThreadPoolInit intercepted: requested=%u -> forcing 1 thread for Co-op determinism", num_threads);
         orig(pool, 1);
     } else {

@@ -69,6 +69,13 @@ void LockstepManager::request_deploy_ready() {
     m_ipc.send(proto::MsgType::LocalControlReq, &ctrl, sizeof(ctrl));
 }
 
+void LockstepManager::request_bridge_shutdown() {
+    if (!m_ipc.is_connected()) return;
+    LOG_INFO("Requesting graceful Co-op bridge shutdown from in-game menu");
+    m_ipc.send(proto::MsgType::ShutdownBridge, nullptr, 0);
+    m_ipc.flush_outbox(400);
+}
+
 bool LockstepManager::pop_next_turn(CommittedTurn& out_turn) {
     std::lock_guard<std::mutex> lk(m_mtx);
     uint64_t now = GetTickCount64();

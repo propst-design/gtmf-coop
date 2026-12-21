@@ -92,16 +92,19 @@ public:
 
     bool is_lockstep_active() const { return m_lockstep_active.load(); }
     bool is_host() const { return m_is_host.load(); }
+    int  slot() const { return m_slot; }
+    bool is_tacgame() const { return m_is_tacgame; }
     bool has_synced_seed(uint32_t& out_seed) const;
 
     // Called from adv_interf order capture hook
     void on_local_order_captured(const uint8_t* data, size_t len);
     // Called from adv_interf placement end / start battle hook
     void on_local_phase_captured(const uint8_t* data, size_t len, bool is_end_placement);
-    // Called from hotkey/HUD for pause/speed/ready requests
+    // Called from hotkey/HUD for pause/speed/ready/disconnect requests
     void request_pause_toggle();
     void request_speed_set(uint16_t speed_x100);
     void request_deploy_ready();
+    void request_bridge_shutdown();
 
     // Called from base_main i_ctrltimer::tick hook
     // Returns true if a committed turn is ready to step; false means stall simulation (render only).

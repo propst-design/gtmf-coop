@@ -48,6 +48,7 @@ enum class MsgType : uint16_t {
     TacticalPing        = 43,  // world-space tactical ping (MOVE / ENEMY / DEFEND)
     PlatoonClaim        = 44,  // soft platoon assignment tag (0=shared, 1=host, 2=client)
     PeerOrderFlash      = 45,  // brief highlight on units just ordered by peer
+    ShutdownBridge      = 46,  // mod -> bridge: cleanly stop co-op session from in-game menu
 };
 
 #pragma pack(push, 1)

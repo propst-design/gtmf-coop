@@ -516,6 +516,12 @@ public:
             queue_peer(type, data, len);
             break;
         }
+        case MsgType::ShutdownBridge: {
+            printf("[MOD] Shutdown requested from in-game Co-op menu -> stopping bridge.\n");
+            LOG_INFO("ShutdownBridge received from in-game menu -> exiting cleanly");
+            running.store(false);
+            break;
+        }
         default:
             break;
         }

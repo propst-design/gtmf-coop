@@ -95,12 +95,173 @@ ID3D11DepthStencilState* g_ds = nullptr;
 
 std::vector<Vertex2D>   g_verts;
 std::atomic<bool>       g_visible{true};
+std::atomic<bool>       g_menu_open{false};
+bool                    g_f6_prev = false;
 bool                    g_f8_prev = false;
 bool                    g_f9_prev = false;
 bool                    g_f10_prev = false;
 bool                    g_speed_prev = false;
 bool                    g_user_toggled_hud = false;
 uint16_t                g_speed_idx = 1; // 0=50, 1=100, 2=200
+
+// In-Game Co-op Menu state (main UI thread)
+struct MenuConfig {
+    bool        loaded = false;
+    std::string player_name = "Player";
+    std::string host_ip     = "127.0.0.1";
+    std::string port_str    = "27055";
+    int         input_delay = 2;
+    bool        show_peer_view    = true;
+    bool        show_pings        = true;
+    bool        show_unit_markers = true;
+    bool        show_claims       = true;
+    bool        compact_hud       = false;
+};
+
+struct UiRect {
+    float x = 0, y = 0, w = 0, h = 0;
+    bool contains(float px, float py) const {
+        return w > 0 && h > 0 && px >= x && px <= x + w && py >= y && py <= y + h;
+    }
+};
+
+MenuConfig  g_cfg;
+int         g_menu_tab = 0;          // 0=SESSION, 1=BATTLE, 2=MARKERS & HUD
+int         g_active_field = -1;     // -1=none, 0=player_name, 1=host_ip, 2=port
+float       g_mouse_x = 0.0f;
+float       g_mouse_y = 0.0f;
+bool        g_mouse_down = false;
+bool        g_click_pending = false;
+float       g_click_x = 0.0f;
+float       g_click_y = 0.0f;
+float       g_last_sw = 1280.0f;
+float       g_last_sh = 720.0f;
+UiRect      g_pill_rect{};           // Clickable [F6] CO-OP pill / button hit rect
+float       g_menu_anim = 0.0f;      // 0..1 smooth fade/slide
+uint64_t    g_last_frame_ms = 0;
+std::string g_toast_msg;
+uint64_t    g_toast_until_ms = 0;
+DWORD       g_spawned_bridge_pid = 0;
+
+void show_toast(const std::string& msg, uint64_t dur_ms = 3500) {
+    g_toast_msg = msg;
+    g_toast_until_ms = GetTickCount64() + dur_ms;
+}
+
+void load_menu_config() {
+    if (g_cfg.loaded) return;
+    g_cfg.loaded = true;
+    char buf[128] = {};
+    GetPrivateProfileStringA("coop", "player_name", "Player", buf, sizeof(buf), ".\\gtmf_coop.ini");
+    g_cfg.player_name = buf;
+    GetPrivateProfileStringA("coop", "host_ip", "127.0.0.1", buf, sizeof(buf), ".\\gtmf_coop.ini");
+    g_cfg.host_ip = buf;
+    GetPrivateProfileStringA("coop", "port", "27055", buf, sizeof(buf), ".\\gtmf_coop.ini");
+    g_cfg.port_str = buf;
+    g_cfg.input_delay       = GetPrivateProfileIntA("coop", "input_delay", 2, ".\\gtmf_coop.ini");
+    if (g_cfg.input_delay < 1 || g_cfg.input_delay > 12) g_cfg.input_delay = 2;
+    g_cfg.show_peer_view    = GetPrivateProfileIntA("ui", "show_peer_view", 1, ".\\gtmf_coop.ini") != 0;
+    g_cfg.show_pings        = GetPrivateProfileIntA("ui", "show_pings", 1, ".\\gtmf_coop.ini") != 0;
+    g_cfg.show_unit_markers = GetPrivateProfileIntA("ui", "show_unit_markers", 1, ".\\gtmf_coop.ini") != 0;
+    g_cfg.show_claims       = GetPrivateProfileIntA("ui", "show_claims", 1, ".\\gtmf_coop.ini") != 0;
+    g_cfg.compact_hud       = GetPrivateProfileIntA("ui", "compact_hud", 0, ".\\gtmf_coop.ini") != 0;
+}
+
+void save_menu_config() {
+    WritePrivateProfileStringA("coop", "player_name", g_cfg.player_name.c_str(), ".\\gtmf_coop.ini");
+    WritePrivateProfileStringA("coop", "host_ip", g_cfg.host_ip.c_str(), ".\\gtmf_coop.ini");
+    WritePrivateProfileStringA("coop", "port", g_cfg.port_str.c_str(), ".\\gtmf_coop.ini");
+    char num[16];
+    snprintf(num, sizeof(num), "%d", g_cfg.input_delay);
+    WritePrivateProfileStringA("coop", "input_delay", num, ".\\gtmf_coop.ini");
+    WritePrivateProfileStringA("ui", "show_peer_view",    g_cfg.show_peer_view ? "1" : "0", ".\\gtmf_coop.ini");
+    WritePrivateProfileStringA("ui", "show_pings",        g_cfg.show_pings ? "1" : "0", ".\\gtmf_coop.ini");
+    WritePrivateProfileStringA("ui", "show_unit_markers", g_cfg.show_unit_markers ? "1" : "0", ".\\gtmf_coop.ini");
+    WritePrivateProfileStringA("ui", "show_claims",       g_cfg.show_claims ? "1" : "0", ".\\gtmf_coop.ini");
+    WritePrivateProfileStringA("ui", "compact_hud",       g_cfg.compact_hud ? "1" : "0", ".\\gtmf_coop.ini");
+}
+
+void stop_coop_bridge_from_menu() {
+    coop::LockstepManager::instance().request_bridge_shutdown();
+    if (g_spawned_bridge_pid != 0) {
+        HANDLE hp = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, g_spawned_bridge_pid);
+        if (hp) {
+            if (WaitForSingleObject(hp, 500) == WAIT_TIMEOUT) {
+                TerminateProcess(hp, 0);
+            }
+            CloseHandle(hp);
+        }
+        g_spawned_bridge_pid = 0;
+    }
+    show_toast("CO-OP DISCONNECTED -- RETURNED TO SINGLE-PLAYER");
+}
+
+void spawn_coop_bridge_from_menu(bool as_host) {
+    save_menu_config();
+    int port = atoi(g_cfg.port_str.c_str());
+    if (port < 1024 || port > 65535) port = 27055;
+    std::string ip = g_cfg.host_ip.empty() ? "127.0.0.1" : g_cfg.host_ip;
+    std::string name = g_cfg.player_name.empty() ? (as_host ? "Host" : "Client") : g_cfg.player_name;
+    // Strip quotes from player name for safe command line
+    for (char& ch : name) { if (ch == '"') ch = ' '; }
+    int slot = coop::LockstepManager::instance().slot();
+
+    char winpos_env[64] = {};
+    std::string wp_arg;
+    if (GetEnvironmentVariableA("GTMF_COOP_WINPOS", winpos_env, sizeof(winpos_env)) > 0 && winpos_env[0]) {
+        wp_arg = std::string(" --winpos ") + winpos_env;
+    }
+
+    char cmd[512];
+    if (as_host) {
+        snprintf(cmd, sizeof(cmd),
+                 "\"gtmf_coop_bridge.exe\" --host --port %d --slot %d --name \"%s\" --delay %d%s",
+                 port, slot, name.c_str(), g_cfg.input_delay, wp_arg.c_str());
+    } else {
+        snprintf(cmd, sizeof(cmd),
+                 "\"gtmf_coop_bridge.exe\" --join %s --port %d --slot %d --name \"%s\" --delay %d%s",
+                 ip.c_str(), port, slot, name.c_str(), g_cfg.input_delay, wp_arg.c_str());
+    }
+
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessA(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
+        g_spawned_bridge_pid = pi.dwProcessId;
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        LOG_INFO("In-game menu spawned %s bridge (PID=%lu): %s", as_host ? "HOST" : "CLIENT", g_spawned_bridge_pid, cmd);
+        char msg[128];
+        if (as_host) snprintf(msg, sizeof(msg), "HOSTING CO-OP ON TCP %d (WAITING FOR PARTNER)", port);
+        else         snprintf(msg, sizeof(msg), "CONNECTING TO %s:%d...", ip.c_str(), port);
+        show_toast(msg, 4500);
+    } else {
+        LOG_ERROR("In-game menu failed to launch gtmf_coop_bridge.exe (err=%lu)", GetLastError());
+        show_toast("ERROR: GTMF_COOP_BRIDGE.EXE NOT FOUND IN GAME ROOT!", 5000);
+    }
+}
+
+void set_menu_open(bool open, const coop::HudSnapshot* snap_opt = nullptr) {
+    bool prev = g_menu_open.exchange(open);
+    if (open && !prev) {
+        load_menu_config();
+        g_active_field = -1;
+        g_click_pending = false;
+        // Release any OS cursor trap immediately so the player can reach every button
+        ::ClipCursor(nullptr);
+        if (snap_opt && snap_opt->lockstep_active) {
+            g_menu_tab = 1; // Default to BATTLE tab when inside an active Co-op battle
+        } else {
+            g_menu_tab = 0; // Default to SESSION tab in Main Menu or when offline
+        }
+    } else if (!open && prev) {
+        if (g_active_field != -1) {
+            save_menu_config();
+            g_active_field = -1;
+        }
+        g_click_pending = false;
+    }
+}
 
 HWND                    g_tracked_hwnd = nullptr;
 
@@ -405,7 +566,7 @@ void render_diegetic_markers(const coop::HudSnapshot& snap, float sw, float sh) 
     // ------------------------------------------------------------------
     // 1. Partner Camera / View Reticle (3D world + 2D Tactical Map)
     // ------------------------------------------------------------------
-    if (sc.has_peer_cam) {
+    if (g_cfg.show_peer_view && sc.has_peer_cam) {
         float sx = 0, sy = 0;
         bool in_front = false;
         if (project_world_to_screen(sc.view_proj, sc.peer_cam[0], sc.peer_cam[1] + 1.5f, sc.peer_cam[2],
@@ -454,7 +615,7 @@ void render_diegetic_markers(const coop::HudSnapshot& snap, float sw, float sh) 
         if (!in_front || sx < 16.0f || sx > sw - 16.0f || sy < 54.0f || sy > sh - 112.0f) continue;
 
         // Per-unit crisp diegetic chevron when partner has this unit selected
-        if (u.peer_selected) {
+        if (g_cfg.show_unit_markers && u.peer_selected) {
             float bob = sinf(time_sec * 4.5f) * 2.0f;
             float cy = sy - 10.0f + bob;
             // Subtle dark outline + crisp downward chevron
@@ -463,7 +624,7 @@ void render_diegetic_markers(const coop::HudSnapshot& snap, float sw, float sh) 
         }
 
         // Per-unit expanding pulse ring when partner just issued an order!
-        if (u.peer_ordered && u.order_age_sec < 4.0f) {
+        if (g_cfg.show_unit_markers && u.peer_ordered && u.order_age_sec < 4.0f) {
             float orr, org, orb;
             role_color(u.order_sender_role, orr, org, orb);
             float fade = 1.0f - (u.order_age_sec / 4.0f);
@@ -495,7 +656,7 @@ void render_diegetic_markers(const coop::HudSnapshot& snap, float sw, float sh) 
 
     for (const auto& c : clusters) {
         float y_cursor = c.sy - 26.0f;
-        if (c.has_order && c.order_age < 4.0f) {
+        if (g_cfg.show_unit_markers && c.has_order && c.order_age < 4.0f) {
             float orr, org, orb;
             role_color(c.order_role, orr, org, orb);
             float fade = (c.order_age > 2.8f) ? (1.0f - (c.order_age - 2.8f) / 1.2f) : 1.0f;
@@ -503,14 +664,14 @@ void render_diegetic_markers(const coop::HudSnapshot& snap, float sw, float sh) 
             snprintf(tag, sizeof(tag), "%s ORDER", c.order_role == 0 ? "HOST" : "CLIENT");
             push_pill_tag(c.sx, y_cursor, 1.05f, tag, orr, org, orb, fade * 0.95f, sw, sh);
             y_cursor -= 16.0f;
-        } else if (c.peer_sel_count > 0) {
+        } else if (g_cfg.show_unit_markers && c.peer_sel_count > 0) {
             char tag[48];
             if (c.peer_sel_count > 1) snprintf(tag, sizeof(tag), "%s (%d)", peer_short, c.peer_sel_count);
             else                      snprintf(tag, sizeof(tag), "%s", peer_short);
             push_pill_tag(c.sx, y_cursor, 1.0f, tag, pr, pg, pb, 0.88f, sw, sh);
             y_cursor -= 15.0f;
         }
-        if (c.claim_owner == 1 || c.claim_owner == 2) {
+        if (g_cfg.show_claims && (c.claim_owner == 1 || c.claim_owner == 2)) {
             float cr, cg, cb;
             role_color(c.claim_owner == 1 ? 0 : 1, cr, cg, cb);
             const char* ctag = (c.claim_owner == 1) ? "[H] HOST" : "[C] CLIENT";
@@ -522,7 +683,7 @@ void render_diegetic_markers(const coop::HudSnapshot& snap, float sw, float sh) 
     // 3. Tactical World/Map Pings (MOVE / ENEMY / DEFEND) + Off-Screen Arrows
     // ------------------------------------------------------------------
     std::vector<EdgeSlot> placed_ping_tags;
-    for (const auto& pg_item : sc.pings) {
+    if (g_cfg.show_pings) for (const auto& pg_item : sc.pings) {
         float age = static_cast<float>(now_ms - pg_item.created_ms) / 1000.0f;
         if (age < 0.0f || age > 8.0f) continue;
 
@@ -584,12 +745,482 @@ void render_diegetic_markers(const coop::HudSnapshot& snap, float sw, float sh) 
     }
 }
 
+void push_border(float x, float y, float w, float h, float thick,
+                 float r, float g, float b, float a, float sw, float sh) {
+    push_rect(x, y, w, thick, r, g, b, a, sw, sh);
+    push_rect(x, y + h - thick, w, thick, r, g, b, a, sw, sh);
+    push_rect(x, y, thick, h, r, g, b, a, sw, sh);
+    push_rect(x + w - thick, y, thick, h, r, g, b, a, sw, sh);
+}
+
+void push_text_centered(float x, float y, float w, float h, float scale, const char* txt,
+                        float r, float g, float b, float a, float sw, float sh) {
+    float tw = static_cast<float>(strlen(txt)) * 6.0f * scale;
+    float th = 7.0f * scale;
+    float tx = x + (w - tw) * 0.5f;
+    float ty = y + (h - th) * 0.5f;
+    push_text(tx, ty, scale, txt, r, g, b, a, sw, sh);
+}
+
+bool ui_button(float x, float y, float w, float h, const char* label, float text_scale,
+               float ar, float ag, float ab, bool active, bool disabled, float alpha, float sw, float sh) {
+    UiRect rc{x, y, w, h};
+    bool hover = !disabled && rc.contains(g_mouse_x, g_mouse_y);
+    bool clicked = !disabled && g_click_pending && rc.contains(g_click_x, g_click_y);
+    bool pressed = hover && g_mouse_down;
+
+    float bg_r = active ? ar * 0.32f : (hover ? 0.16f : 0.11f);
+    float bg_g = active ? ag * 0.32f : (hover ? 0.19f : 0.13f);
+    float bg_b = active ? ab * 0.32f : (hover ? 0.17f : 0.12f);
+    if (pressed) { bg_r *= 1.25f; bg_g *= 1.25f; bg_b *= 1.25f; }
+    if (disabled) { bg_r = 0.08f; bg_g = 0.09f; bg_b = 0.09f; }
+
+    float ba = disabled ? 0.25f : (active ? 0.95f : (hover ? 0.85f : 0.45f));
+    float br = active || hover ? ar : 0.38f;
+    float bg = active || hover ? ag : 0.44f;
+    float bb = active || hover ? ab : 0.36f;
+
+    push_rect(x, y, w, h, bg_r, bg_g, bg_b, 0.94f * alpha, sw, sh);
+    if (active) {
+        push_rect(x, y, 3.0f, h, ar, ag, ab, 0.98f * alpha, sw, sh);
+    }
+    push_border(x, y, w, h, active || hover ? 1.5f : 1.0f, br, bg, bb, ba * alpha, sw, sh);
+
+    float tr = disabled ? 0.45f : (active || hover ? 0.98f : 0.86f);
+    float tg = disabled ? 0.48f : (active || hover ? 0.98f : 0.89f);
+    float tb = disabled ? 0.45f : (active || hover ? 0.92f : 0.82f);
+    push_text_centered(x, y + (pressed ? 1.0f : 0.0f), w, h, text_scale, label, tr, tg, tb, alpha, sw, sh);
+    return clicked;
+}
+
+void ui_textbox(int field_id, float x, float y, float w, float h, const char* label,
+                const std::string& val, float alpha, float sw, float sh) {
+    push_text(x, y - 15.0f, 1.15f, label, 0.72f, 0.78f, 0.66f, alpha, sw, sh);
+    UiRect rc{x, y, w, h};
+    bool hover = rc.contains(g_mouse_x, g_mouse_y);
+    bool focused = (g_active_field == field_id);
+    if (g_click_pending && rc.contains(g_click_x, g_click_y)) {
+        g_active_field = field_id;
+        focused = true;
+    }
+
+    push_rect(x, y, w, h, focused ? 0.05f : 0.04f, focused ? 0.07f : 0.05f, focused ? 0.06f : 0.05f, 0.96f * alpha, sw, sh);
+    float br = focused ? 0.94f : (hover ? 0.62f : 0.34f);
+    float bg = focused ? 0.76f : (hover ? 0.68f : 0.40f);
+    float bb = focused ? 0.28f : (hover ? 0.50f : 0.32f);
+    push_border(x, y, w, h, focused ? 1.8f : 1.0f, br, bg, bb, 0.92f * alpha, sw, sh);
+
+    float scale = 1.40f;
+    float ty = y + (h - 7.0f * scale) * 0.5f;
+    push_text(x + 10.0f, ty, scale, val.c_str(), 0.96f, 0.97f, 0.92f, alpha, sw, sh);
+    if (focused && ((GetTickCount64() / 480ULL) % 2ULL == 0)) {
+        float cx = x + 10.0f + static_cast<float>(val.size()) * 6.0f * scale + 1.0f;
+        if (cx < x + w - 6.0f) {
+            push_rect(cx, ty - 1.0f, 2.0f, 7.0f * scale + 2.0f, 0.94f, 0.76f, 0.28f, alpha, sw, sh);
+        }
+    }
+}
+
+bool ui_checkbox(float x, float y, float w, float h, const char* label, bool& val, float alpha, float sw, float sh) {
+    UiRect rc{x, y, w, h};
+    bool hover = rc.contains(g_mouse_x, g_mouse_y);
+    bool clicked = g_click_pending && rc.contains(g_click_x, g_click_y);
+    if (clicked) {
+        val = !val;
+        save_menu_config();
+    }
+    if (hover) {
+        push_rect(x, y, w, h, 0.13f, 0.16f, 0.14f, 0.65f * alpha, sw, sh);
+    }
+    float bx = x + 6.0f;
+    float by = y + (h - 18.0f) * 0.5f;
+    push_rect(bx, by, 18.0f, 18.0f, 0.04f, 0.06f, 0.05f, 0.95f * alpha, sw, sh);
+    push_border(bx, by, 18.0f, 18.0f, 1.5f,
+                val ? 0.58f : (hover ? 0.60f : 0.36f),
+                val ? 0.82f : (hover ? 0.66f : 0.42f),
+                val ? 0.42f : (hover ? 0.52f : 0.34f),
+                0.95f * alpha, sw, sh);
+    if (val) {
+        push_rect(bx + 4.0f, by + 4.0f, 10.0f, 10.0f, 0.42f, 0.86f, 0.44f, 0.98f * alpha, sw, sh);
+    }
+    push_text(bx + 28.0f, y + (h - 7.0f * 1.3f) * 0.5f, 1.3f, label,
+              hover ? 0.98f : 0.88f, hover ? 0.99f : 0.91f, hover ? 0.94f : 0.85f, alpha, sw, sh);
+    return clicked;
+}
+
+void paste_clipboard_into_active_field() {
+    if (g_active_field < 0 || g_active_field > 2) return;
+    if (!OpenClipboard(g_tracked_hwnd)) return;
+    HANDLE h = GetClipboardData(CF_TEXT);
+    if (h) {
+        const char* p = static_cast<const char*>(GlobalLock(h));
+        if (p) {
+            std::string& dst = (g_active_field == 0) ? g_cfg.player_name
+                             : (g_active_field == 1) ? g_cfg.host_ip
+                             : g_cfg.port_str;
+            size_t max_len = (g_active_field == 0) ? 24 : (g_active_field == 1 ? 45 : 5);
+            dst.clear();
+            for (; *p && dst.size() < max_len; ++p) {
+                char c = *p;
+                if (c == '\r' || c == '\n') break;
+                if (g_active_field == 2) {
+                    if (c >= '0' && c <= '9') dst.push_back(c);
+                } else if (g_active_field == 1) {
+                    if ((c >= '0' && c <= '9') || c == '.' || c == ':' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-') dst.push_back(c);
+                } else {
+                    if (c >= 32 && c <= 126 && c != '"') dst.push_back(c);
+                }
+            }
+            GlobalUnlock(h);
+            save_menu_config();
+        }
+    }
+    CloseClipboard();
+}
+
+void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
+    uint64_t now = GetTickCount64();
+    float dt = (g_last_frame_ms == 0) ? 0.016f : static_cast<float>(now - g_last_frame_ms) / 1000.0f;
+    if (dt < 0.0f || dt > 0.1f) dt = 0.016f;
+    g_last_frame_ms = now;
+
+    bool open = g_menu_open.load();
+    float target = open ? 1.0f : 0.0f;
+    g_menu_anim += (target - g_menu_anim) * (dt * 14.0f > 1.0f ? 1.0f : dt * 14.0f);
+    if (fabsf(g_menu_anim - target) < 0.01f) g_menu_anim = target;
+    if (g_menu_anim <= 0.01f) {
+        g_click_pending = false;
+        return;
+    }
+
+    // Keep mouse coords fresh even if WM_MOUSEMOVE was quiet
+    if (g_tracked_hwnd) {
+        POINT pt{};
+        RECT crc{};
+        if (GetCursorPos(&pt) && ScreenToClient(g_tracked_hwnd, &pt) && GetClientRect(g_tracked_hwnd, &crc)) {
+            int cw = crc.right - crc.left;
+            int ch = crc.bottom - crc.top;
+            if (cw > 0 && ch > 0) {
+                g_mouse_x = static_cast<float>(pt.x) * (sw / static_cast<float>(cw));
+                g_mouse_y = static_cast<float>(pt.y) * (sh / static_cast<float>(ch));
+            }
+        }
+    }
+
+    float a = g_menu_anim;
+    // Soft translucent vignette behind modal
+    push_rect(0.0f, 0.0f, sw, sh, 0.02f, 0.03f, 0.025f, 0.52f * a, sw, sh);
+
+    float mw = 640.0f;
+    float mh = 492.0f;
+    if (mw > sw - 28.0f) mw = sw - 28.0f;
+    if (mh > sh - 28.0f) mh = sh - 28.0f;
+    float mx = (sw - mw) * 0.5f;
+    float my = (sh - mh) * 0.5f + (1.0f - a) * 14.0f;
+
+    // Click outside modal closes it cleanly
+    UiRect modal_rc{mx, my, mw, mh};
+    if (open && g_click_pending && !modal_rc.contains(g_click_x, g_click_y)) {
+        set_menu_open(false);
+        g_click_pending = false;
+        return;
+    }
+
+    // Drop shadow + dark Eastern-Front slate body + brass top bar & crisp outline
+    push_rect(mx + 6.0f, my + 6.0f, mw, mh, 0.0f, 0.0f, 0.0f, 0.58f * a, sw, sh);
+    push_rect(mx, my, mw, mh, 0.06f, 0.08f, 0.07f, 0.96f * a, sw, sh);
+    push_rect(mx, my, mw, 44.0f, 0.09f, 0.12f, 0.10f, 0.98f * a, sw, sh);
+    push_rect(mx, my, mw, 3.0f, 0.78f, 0.66f, 0.30f, 0.98f * a, sw, sh);
+    push_border(mx, my, mw, mh, 1.5f, 0.42f, 0.48f, 0.36f, 0.90f * a, sw, sh);
+
+    // Header status LED + Title + Close [X]
+    float lr = 0.55f, lg = 0.58f, lb = 0.55f;
+    if (snap.desync_detected)       { lr = 0.96f; lg = 0.22f; lb = 0.22f; }
+    else if (snap.lockstep_active)  { lr = 0.28f; lg = 0.92f; lb = 0.42f; }
+    else if (snap.peer_connected)   { lr = 0.28f; lg = 0.86f; lb = 0.94f; }
+    else if (snap.bridge_connected) { lr = 0.94f; lg = 0.72f; lb = 0.24f; }
+    push_rect(mx + 16.0f, my + 16.0f, 12.0f, 12.0f, lr, lg, lb, a, sw, sh);
+    push_text(mx + 36.0f, my + 15.0f, 1.65f, "GTMF CO-OP CONTROL", 0.96f, 0.96f, 0.90f, a, sw, sh);
+
+    const char* role_badge = !snap.bridge_connected ? "OFFLINE" : (snap.is_host ? "HOST" : "CLIENT");
+    float rbr = 0.55f, rbg = 0.60f, rbb = 0.55f;
+    if (snap.bridge_connected) role_color(snap.is_host ? 0 : 1, rbr, rbg, rbb);
+    push_pill_tag(mx + mw - 102.0f, my + 12.0f, 1.25f, role_badge, rbr, rbg, rbb, a, sw, sh);
+
+    if (ui_button(mx + mw - 44.0f, my + 9.0f, 32.0f, 26.0f, "X", 1.45f,
+                  0.92f, 0.34f, 0.28f, false, false, a, sw, sh)) {
+        set_menu_open(false);
+        g_click_pending = false;
+        return;
+    }
+
+    // 3 Navigation Tabs
+    float tx = mx + 16.0f;
+    float ty = my + 52.0f;
+    float tw = (mw - 48.0f) / 3.0f;
+    if (ui_button(tx, ty, tw, 30.0f, "SESSION", 1.35f, 0.94f, 0.76f, 0.28f, g_menu_tab == 0, false, a, sw, sh)) {
+        g_menu_tab = 0; g_active_field = -1;
+    }
+    if (ui_button(tx + tw + 8.0f, ty, tw, 30.0f, "BATTLE", 1.35f, 0.94f, 0.76f, 0.28f, g_menu_tab == 1, false, a, sw, sh)) {
+        g_menu_tab = 1; g_active_field = -1;
+    }
+    if (ui_button(tx + (tw + 8.0f) * 2.0f, ty, tw, 30.0f, "MARKERS & HUD", 1.35f, 0.94f, 0.76f, 0.28f, g_menu_tab == 2, false, a, sw, sh)) {
+        g_menu_tab = 2; g_active_field = -1;
+    }
+
+    // Content container
+    float cx = mx + 16.0f;
+    float cy = my + 92.0f;
+    float cw = mw - 32.0f;
+
+    if (g_menu_tab == 0) {
+        // --- TAB 0: SESSION (Host / Join / Disconnect) ---
+        push_rect(cx, cy, cw, 50.0f, 0.09f, 0.11f, 0.10f, 0.92f * a, sw, sh);
+        push_border(cx, cy, cw, 50.0f, 1.0f, 0.30f, 0.36f, 0.28f, 0.85f * a, sw, sh);
+        push_rect(cx, cy, 4.0f, 50.0f, lr, lg, lb, 0.95f * a, sw, sh);
+
+        char st1[128], st2[128];
+        if (!snap.bridge_connected) {
+            snprintf(st1, sizeof(st1), "STATUS: OFFLINE (SINGLE-PLAYER)");
+            snprintf(st2, sizeof(st2), "CLICK HOST CO-OP OR ENTER HOST IP AND CLICK JOIN CO-OP");
+        } else if (!snap.peer_connected) {
+            snprintf(st1, sizeof(st1), "STATUS: %s -- WAITING FOR PARTNER",
+                     snap.is_host ? "HOSTING SESSION" : "CONNECTING TO HOST");
+            snprintf(st2, sizeof(st2), "TCP PORT %s  |  DELAY %d TURNS  |  SLOT %d",
+                     g_cfg.port_str.c_str(), g_cfg.input_delay, coop::LockstepManager::instance().slot());
+        } else {
+            snprintf(st1, sizeof(st1), "STATUS: LINKED WITH %s  (RTT %ums)",
+                     snap.peer_name.empty() ? "PARTNER" : snap.peer_name.c_str(), snap.rtt_ms);
+            snprintf(st2, sizeof(st2), "%s  |  %s",
+                     snap.is_host ? "YOU ARE HOST (PICK ANY SKIRMISH OR CAMPAIGN)" : "YOU ARE CLIENT (AUTO-JOINS HOST BATTLE)",
+                     snap.lockstep_active ? "LOCKSTEP ACTIVE" : "IN LOBBY");
+        }
+        push_text(cx + 14.0f, cy + 10.0f, 1.35f, st1, 0.96f, 0.97f, 0.91f, a, sw, sh);
+        push_text(cx + 14.0f, cy + 31.0f, 1.10f, st2, 0.72f, 0.80f, 0.68f, a, sw, sh);
+
+        // Editable inputs: Player Name, Port, Slot info
+        float r1y = cy + 74.0f;
+        ui_textbox(0, cx, r1y, 286.0f, 34.0f, "PLAYER NAME", g_cfg.player_name, a, sw, sh);
+        ui_textbox(2, cx + 300.0f, r1y, 134.0f, 34.0f, "TCP PORT", g_cfg.port_str, a, sw, sh);
+
+        push_text(cx + 448.0f, r1y - 15.0f, 1.15f, "INSTANCE SLOT", 0.72f, 0.78f, 0.66f, a, sw, sh);
+        push_rect(cx + 448.0f, r1y, cw - 448.0f, 34.0f, 0.08f, 0.10f, 0.09f, 0.88f * a, sw, sh);
+        push_border(cx + 448.0f, r1y, cw - 448.0f, 34.0f, 1.0f, 0.28f, 0.34f, 0.28f, 0.80f * a, sw, sh);
+        char slb[32];
+        snprintf(slb, sizeof(slb), "SLOT %d", coop::LockstepManager::instance().slot());
+        push_text_centered(cx + 448.0f, r1y, cw - 448.0f, 34.0f, 1.35f, slb, 0.80f, 0.86f, 0.76f, a, sw, sh);
+
+        // Host IP + [PASTE IP] button
+        float r2y = cy + 136.0f;
+        ui_textbox(1, cx, r2y, cw - 156.0f, 34.0f, "HOST IP ADDRESS (FOR JOINING LAN / WAN)", g_cfg.host_ip, a, sw, sh);
+        if (ui_button(cx + cw - 144.0f, r2y, 144.0f, 34.0f, "PASTE IP", 1.30f,
+                      0.56f, 0.72f, 0.50f, false, false, a, sw, sh)) {
+            g_active_field = 1;
+            paste_clipboard_into_active_field();
+            show_toast("PASTED HOST IP FROM CLIPBOARD");
+        }
+
+        // Delay Presets
+        float r3y = cy + 196.0f;
+        push_text(cx, r3y - 15.0f, 1.15f, "LOCKSTEP INPUT DELAY (HIGHER = SMOOTHER ON WAN)", 0.72f, 0.78f, 0.66f, a, sw, sh);
+        float dw = (cw - 16.0f) / 3.0f;
+        if (ui_button(cx, r3y, dw, 32.0f, "2: LAN / 1-PC (100ms)", 1.18f,
+                      0.94f, 0.76f, 0.28f, g_cfg.input_delay == 2, false, a, sw, sh)) {
+            g_cfg.input_delay = 2; save_menu_config();
+        }
+        if (ui_button(cx + dw + 8.0f, r3y, dw, 32.0f, "4: WAN (200ms)", 1.18f,
+                      0.94f, 0.76f, 0.28f, g_cfg.input_delay == 4, false, a, sw, sh)) {
+            g_cfg.input_delay = 4; save_menu_config();
+        }
+        if (ui_button(cx + (dw + 8.0f) * 2.0f, r3y, dw, 32.0f, "6: HIGH RTT (300ms)", 1.18f,
+                      0.94f, 0.76f, 0.28f, g_cfg.input_delay == 6, false, a, sw, sh)) {
+            g_cfg.input_delay = 6; save_menu_config();
+        }
+
+        // Primary Action Buttons
+        float r4y = cy + 248.0f;
+        if (!snap.bridge_connected) {
+            float bw = (cw - 14.0f) * 0.5f;
+            if (ui_button(cx, r4y, bw, 46.0f, "HOST CO-OP", 1.65f,
+                          0.94f, 0.76f, 0.28f, true, false, a, sw, sh)) {
+                g_active_field = -1;
+                spawn_coop_bridge_from_menu(true);
+            }
+            if (ui_button(cx + bw + 14.0f, r4y, bw, 46.0f, "JOIN CO-OP", 1.65f,
+                          0.26f, 0.86f, 0.94f, true, false, a, sw, sh)) {
+                g_active_field = -1;
+                spawn_coop_bridge_from_menu(false);
+            }
+        } else {
+            if (ui_button(cx, r4y, cw, 46.0f, "DISCONNECT / STOP CO-OP", 1.55f,
+                          0.92f, 0.28f, 0.24f, true, false, a, sw, sh)) {
+                g_active_field = -1;
+                stop_coop_bridge_from_menu();
+            }
+        }
+
+        // Bottom info tip box
+        float r5y = cy + 308.0f;
+        push_rect(cx, r5y, cw, 44.0f, 0.05f, 0.07f, 0.06f, 0.86f * a, sw, sh);
+        push_border(cx, r5y, cw, 44.0f, 1.0f, 0.24f, 0.30f, 0.24f, 0.75f * a, sw, sh);
+        push_text(cx + 10.0f, r5y + 8.0f, 1.08f, "HOST PICKS ANY WW2 OR DLC SKIRMISH / CAMPAIGN -- CLIENT AUTO-JOINS!", 0.78f, 0.85f, 0.74f, a, sw, sh);
+        char wan_tip[128];
+        snprintf(wan_tip, sizeof(wan_tip), "WAN TIP: FORWARD TCP %s ON HOST ROUTER OR USE TAILSCALE / ZEROTIER", g_cfg.port_str.c_str());
+        push_text(cx + 10.0f, r5y + 25.0f, 1.05f, wan_tip, 0.60f, 0.68f, 0.58f, a, sw, sh);
+    } else if (g_menu_tab == 1) {
+        // --- TAB 1: BATTLE CONTROLS & TELEMETRY ---
+        float bw2 = (cw - 12.0f) * 0.5f;
+        auto draw_card = [&](float x, float y, float w, float h, const char* title, const char* v1, const char* v2) {
+            push_rect(x, y, w, h, 0.09f, 0.11f, 0.10f, 0.92f * a, sw, sh);
+            push_border(x, y, w, h, 1.0f, 0.30f, 0.36f, 0.28f, 0.80f * a, sw, sh);
+            push_text(x + 10.0f, y + 8.0f, 1.08f, title, 0.62f, 0.72f, 0.58f, a, sw, sh);
+            push_text(x + 10.0f, y + 24.0f, 1.38f, v1, 0.95f, 0.97f, 0.91f, a, sw, sh);
+            push_text(x + 10.0f, y + 42.0f, 1.08f, v2, 0.74f, 0.80f, 0.70f, a, sw, sh);
+        };
+
+        char v1[64], v2[64];
+        snprintf(v1, sizeof(v1), "%s", snap.lockstep_active ? "LOCKSTEP ACTIVE" : (snap.bridge_connected ? "IN LOBBY" : "OFFLINE"));
+        snprintf(v2, sizeof(v2), "ROLE: %s", snap.bridge_connected ? (snap.is_host ? "HOST" : "CLIENT") : "SINGLE-PLAYER");
+        draw_card(cx, cy, bw2, 60.0f, "SESSION STATE", v1, v2);
+
+        snprintf(v1, sizeof(v1), "%s", snap.peer_connected ? (snap.peer_name.empty() ? "CONNECTED" : snap.peer_name.c_str()) : "NO PARTNER");
+        snprintf(v2, sizeof(v2), "PING RTT: %u ms", snap.rtt_ms);
+        draw_card(cx + bw2 + 12.0f, cy, bw2, 60.0f, "CO-OP PARTNER", v1, v2);
+
+        snprintf(v1, sizeof(v1), "TURN %u   (%.1fx)", snap.current_turn, snap.speed_x100 / 100.0f);
+        snprintf(v2, sizeof(v2), "STATE: %s", snap.paused ? "PAUSED" : (snap.stalled ? "SYNCING..." : "RUNNING"));
+        draw_card(cx, cy + 70.0f, bw2, 60.0f, "SIMULATION CLOCK", v1, v2);
+
+        snprintf(v1, sizeof(v1), "DT1: %08X", snap.last_dt1_hash);
+        snprintf(v2, sizeof(v2), "SEED: %08X  ORD: %u/%u", snap.battle_seed, snap.orders_sent, snap.orders_executed);
+        draw_card(cx + bw2 + 12.0f, cy + 70.0f, bw2, 60.0f, "DETERMINISM SYNC", v1, v2);
+
+        // Deployment Ready Box
+        float dy = cy + 144.0f;
+        push_rect(cx, dy, cw, 68.0f, 0.08f, 0.10f, 0.09f, 0.92f * a, sw, sh);
+        push_border(cx, dy, cw, 68.0f, 1.0f, 0.34f, 0.40f, 0.30f, 0.85f * a, sw, sh);
+        bool host_rdy   = snap.is_host ? snap.local_deploy_ready : snap.peer_deploy_ready;
+        bool client_rdy = snap.is_host ? snap.peer_deploy_ready  : snap.local_deploy_ready;
+        push_text(cx + 12.0f, dy + 10.0f, 1.15f, "DEPLOYMENT PHASE SYNC", 0.72f, 0.78f, 0.66f, a, sw, sh);
+        char dep_txt[96];
+        if (snap.battle_started) {
+            snprintf(dep_txt, sizeof(dep_txt), "BATTLE IN PROGRESS -- BOTH PLAYERS DEPLOYED");
+        } else {
+            snprintf(dep_txt, sizeof(dep_txt), "HOST: [%s]    CLIENT: [%s]",
+                     host_rdy ? "READY" : "WAITING", client_rdy ? "READY" : "WAITING");
+        }
+        push_text(cx + 12.0f, dy + 34.0f, 1.35f, dep_txt, 0.95f, 0.96f, 0.89f, a, sw, sh);
+        bool can_rdy = snap.lockstep_active && !snap.battle_started;
+        if (ui_button(cx + cw - 196.0f, dy + 14.0f, 184.0f, 40.0f,
+                      snap.local_deploy_ready ? "UNREADY (F8)" : "READY UP (F8)", 1.35f,
+                      0.32f, 0.88f, 0.44f, snap.local_deploy_ready, !can_rdy, a, sw, sh)) {
+            coop::LockstepManager::instance().request_deploy_ready();
+        }
+
+        // Pause & Speed Controls
+        float sy2 = cy + 226.0f;
+        push_text(cx, sy2 - 2.0f, 1.15f, "SYNCHRONIZED BATTLE CONTROLS", 0.72f, 0.78f, 0.66f, a, sw, sh);
+        bool in_tac = snap.lockstep_active;
+        if (ui_button(cx, sy2 + 16.0f, 240.0f, 42.0f,
+                      snap.paused ? "RESUME BATTLE (F10)" : "PAUSE BATTLE (F10)", 1.30f,
+                      0.94f, 0.76f, 0.28f, snap.paused, !in_tac, a, sw, sh)) {
+            coop::LockstepManager::instance().request_pause_toggle();
+        }
+        float spx = cx + 254.0f;
+        float spw = (cw - 254.0f - 16.0f) / 3.0f;
+        if (ui_button(spx, sy2 + 16.0f, spw, 42.0f, "0.5x", 1.45f,
+                      0.94f, 0.76f, 0.28f, in_tac && snap.speed_x100 <= 60, !in_tac, a, sw, sh)) {
+            coop::LockstepManager::instance().request_speed_set(50);
+        }
+        if (ui_button(spx + spw + 8.0f, sy2 + 16.0f, spw, 42.0f, "1.0x", 1.45f,
+                      0.94f, 0.76f, 0.28f, in_tac && snap.speed_x100 > 60 && snap.speed_x100 <= 140, !in_tac, a, sw, sh)) {
+            coop::LockstepManager::instance().request_speed_set(100);
+        }
+        if (ui_button(spx + (spw + 8.0f) * 2.0f, sy2 + 16.0f, spw, 42.0f, "2.0x", 1.45f,
+                      0.94f, 0.76f, 0.28f, in_tac && snap.speed_x100 > 140, !in_tac, a, sw, sh)) {
+            coop::LockstepManager::instance().request_speed_set(200);
+        }
+
+        // Sync Banner
+        float bny = cy + 306.0f;
+        if (snap.desync_detected) {
+            push_rect(cx, bny, cw, 44.0f, 0.46f, 0.08f, 0.08f, 0.94f * a, sw, sh);
+            char ds[128];
+            snprintf(ds, sizeof(ds), "DESYNC AT TURN %u  |  HOST:%08X  CLIENT:%08X",
+                     snap.desync_turn, snap.desync_host_hash, snap.desync_client_hash);
+            push_text_centered(cx, bny, cw, 44.0f, 1.30f, ds, 1.0f, 0.92f, 0.92f, a, sw, sh);
+        } else {
+            push_rect(cx, bny, cw, 44.0f, 0.07f, 0.14f, 0.09f, 0.88f * a, sw, sh);
+            push_border(cx, bny, cw, 44.0f, 1.0f, 0.24f, 0.56f, 0.30f, 0.80f * a, sw, sh);
+            push_text_centered(cx, bny, cw, 44.0f, 1.25f,
+                               snap.lockstep_active ? "DETERMINISTIC LOCKSTEP IN SYNC -- 0 DESYNCS"
+                                                    : "START A BATTLE TO ACTIVATE LOCKSTEP CONTROLS",
+                               0.72f, 0.92f, 0.74f, a, sw, sh);
+        }
+    } else {
+        // --- TAB 2: MARKERS & HUD + HOTKEY GUIDE ---
+        bool hud_on = g_visible.load();
+        if (ui_checkbox(cx, cy + 2.0f, cw, 32.0f, "Show Co-op Status HUD Overlay (F9)", hud_on, a, sw, sh)) {
+            g_user_toggled_hud = true;
+            g_visible.store(hud_on);
+        }
+        ui_checkbox(cx, cy + 38.0f, cw, 32.0f, "Compact Single-Line Status Bar", g_cfg.compact_hud, a, sw, sh);
+        ui_checkbox(cx, cy + 74.0f, cw, 32.0f, "Show Partner Camera Reticle & Off-Screen Distance Arrows", g_cfg.show_peer_view, a, sw, sh);
+        ui_checkbox(cx, cy + 110.0f, cw, 32.0f, "Show Tactical Pings (Alt+LMB Move / Alt+RMB Enemy / Alt+MMB Defend)", g_cfg.show_pings, a, sw, sh);
+        ui_checkbox(cx, cy + 146.0f, cw, 32.0f, "Show Partner Selected Unit Chevrons & Order Pulse Rings", g_cfg.show_unit_markers, a, sw, sh);
+        ui_checkbox(cx, cy + 182.0f, cw, 32.0f, "Show Soft Platoon Claim Badges (Alt+T)", g_cfg.show_claims, a, sw, sh);
+
+        // Hotkey reference box
+        float hy = cy + 228.0f;
+        push_rect(cx, hy, cw, 124.0f, 0.05f, 0.07f, 0.06f, 0.90f * a, sw, sh);
+        push_border(cx, hy, cw, 124.0f, 1.0f, 0.30f, 0.36f, 0.28f, 0.80f * a, sw, sh);
+        push_text(cx + 12.0f, hy + 10.0f, 1.25f, "QUICK HOTKEY REFERENCE", 0.94f, 0.76f, 0.28f, a, sw, sh);
+        push_text(cx + 12.0f, hy + 32.0f, 1.15f, "F6             : OPEN / CLOSE THIS CO-OP MENU", 0.86f, 0.90f, 0.84f, a, sw, sh);
+        push_text(cx + 12.0f, hy + 50.0f, 1.15f, "F8             : TOGGLE DEPLOYMENT READY-UP", 0.86f, 0.90f, 0.84f, a, sw, sh);
+        push_text(cx + 12.0f, hy + 68.0f, 1.15f, "F9 / F10       : TOGGLE HUD  |  CO-OP PAUSE (CTRL+F10 SPEED)", 0.86f, 0.90f, 0.84f, a, sw, sh);
+        push_text(cx + 12.0f, hy + 86.0f, 1.15f, "ALT+LMB/RMB/E  : MOVE / ENEMY / DEFEND TACTICAL PING", 0.86f, 0.90f, 0.84f, a, sw, sh);
+        push_text(cx + 12.0f, hy + 104.0f, 1.15f, "ALT+T          : CLAIM / RELEASE SELECTED PLATOON", 0.86f, 0.90f, 0.84f, a, sw, sh);
+    }
+
+    // Footer status / toast bar
+    float fy = my + mh - 32.0f;
+    push_rect(mx + 1.0f, fy, mw - 2.0f, 31.0f, 0.04f, 0.06f, 0.05f, 0.95f * a, sw, sh);
+    push_rect(mx + 1.0f, fy, mw - 2.0f, 1.0f, 0.28f, 0.34f, 0.26f, 0.80f * a, sw, sh);
+    if (!g_toast_msg.empty() && now < g_toast_until_ms) {
+        push_text(mx + 16.0f, fy + 10.0f, 1.18f, g_toast_msg.c_str(), 0.96f, 0.82f, 0.34f, a, sw, sh);
+    } else {
+        push_text(mx + 16.0f, fy + 10.0f, 1.10f, "[F6 / ESC] CLOSE MENU   |   CONFIG AUTO-SAVED TO GTMF_COOP.INI",
+                  0.58f, 0.66f, 0.56f, a, sw, sh);
+    }
+
+    // Subtle crisp tactical software cursor so pointer is ALWAYS visible over the menu
+    if (open) {
+        float x = g_mouse_x, y = g_mouse_y;
+        push_tri(x, y, x + 13.0f, y + 6.0f, x + 5.0f, y + 14.0f, 0.02f, 0.03f, 0.02f, 0.90f * a, sw, sh);
+        push_tri(x + 1.0f, y + 1.0f, x + 11.0f, y + 6.0f, x + 5.5f, y + 12.0f, 0.96f, 0.82f, 0.34f, 0.98f * a, sw, sh);
+    }
+
+    g_click_pending = false;
+}
+
 void poll_hotkeys(const coop::HudSnapshot& snap) {
     // Only process hotkeys for the currently focused window (critical for 1-PC 2-instance testing!)
     if (g_tracked_hwnd && engine::get_real_foreground_window() != g_tracked_hwnd) {
+        g_f6_prev = g_f8_prev = g_f9_prev = g_f10_prev = g_speed_prev = false;
+        return;
+    }
+    bool f6   = (GetAsyncKeyState(VK_F6)  & 0x8000) != 0;
+    if (f6 && !g_f6_prev) {
+        set_menu_open(!g_menu_open.load(), &snap);
+    }
+    g_f6_prev = f6;
+
+    // Pause gameplay hotkeys while typing/interacting inside the Co-op Menu
+    if (g_menu_open.load()) {
         g_f8_prev = g_f9_prev = g_f10_prev = g_speed_prev = false;
         return;
     }
+
     bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
     bool f8   = (GetAsyncKeyState(VK_F8)  & 0x8000) != 0;
     bool f9   = (GetAsyncKeyState(VK_F9)  & 0x8000) != 0;
@@ -626,20 +1257,31 @@ void render_hud(IDXGISwapChain* sc) {
     DXGI_SWAP_CHAIN_DESC desc{};
     sc->GetDesc(&desc);
     track_game_hwnd(desc.OutputWindow);
+    load_menu_config();
     auto snap = coop::LockstepManager::instance().get_hud_snapshot();
     poll_hotkeys(snap);
-    if (!g_visible.load()) return;
     if (!ensure_d3d_resources(sc)) return;
 
     float sw = static_cast<float>(desc.BufferDesc.Width  ? desc.BufferDesc.Width  : 1280);
     float sh = static_cast<float>(desc.BufferDesc.Height ? desc.BufferDesc.Height : 720);
+    g_last_sw = sw;
+    g_last_sh = sh;
 
-    // Stay invisible in offline Single-Player unless the user explicitly toggles F9
-    if (!snap.bridge_connected && !g_user_toggled_hud) return;
+    bool is_tac = coop::LockstepManager::instance().is_tacgame();
+    bool show_main_menu_pill = !is_tac;
+    bool show_hud_card = g_visible.load() && (snap.bridge_connected || g_user_toggled_hud);
+    bool show_menu = g_menu_open.load() || g_menu_anim > 0.01f;
+
+    if (!show_main_menu_pill && !show_hud_card && !show_menu) {
+        g_pill_rect = {};
+        return;
+    }
 
     bool show_deploy_bar = snap.lockstep_active && !snap.battle_started && !snap.desync_detected;
 
     g_verts.clear();
+    g_pill_rect = {};
+
     // In 1-PC split-window mode, draw a crisp 3px focus border so it is unmistakable which side has input!
     if (engine::is_split_window_mode() && snap.bridge_connected) {
         bool focused = (engine::get_real_foreground_window() == desc.OutputWindow);
@@ -654,63 +1296,115 @@ void render_hud(IDXGISwapChain* sc) {
         push_rect(0.0f, 0.0f, bt, sh, fr, fg, fb, fa, sw, sh);
         push_rect(sw - bt, 0.0f, bt, sh, fr, fg, fb, fa, sw, sh);
     }
-    // Draw diegetic 3D / 2D tactical co-op markers underneath the top-left status card
-    render_diegetic_markers(snap, sw, sh);
 
-    // Position cleanly below the game's top tactical toolbar (never overlapping icons)
-    float px = 12.0f;
-    float py = (sh * 0.105f > 56.0f) ? (sh * 0.105f) : 56.0f;
-    float pw = 548.0f;
-    float ph = (snap.desync_detected || show_deploy_bar) ? 102.0f : 76.0f;
+    // Draw diegetic 3D / 2D tactical co-op markers underneath HUD & menu
+    if (is_tac && snap.lockstep_active) {
+        render_diegetic_markers(snap, sw, sh);
+    }
 
-    // Subtle drop shadow + dark military slate card + olive/brass header accent
-    push_rect(px + 3.0f, py + 3.0f, pw, ph, 0.0f, 0.0f, 0.0f, 0.45f, sw, sh);
-    push_rect(px, py, pw, ph, 0.07f, 0.09f, 0.08f, 0.88f, sw, sh);
-    push_rect(px, py, pw, 2.0f, 0.56f, 0.64f, 0.44f, 0.95f, sw, sh);
-    push_rect(px, py + ph - 1.0f, pw, 1.0f, 0.35f, 0.40f, 0.30f, 0.85f, sw, sh);
-    push_rect(px, py, 1.0f, ph, 0.35f, 0.40f, 0.30f, 0.85f, sw, sh);
-    push_rect(px + pw - 1.0f, py, 1.0f, ph, 0.35f, 0.40f, 0.30f, 0.85f, sw, sh);
-
-    // Status LED
+    // Status LED color shared by pill & HUD card
     float lr = 0.90f, lg = 0.68f, lb = 0.22f; // amber = waiting
     if (snap.desync_detected)        { lr = 0.96f; lg = 0.20f; lb = 0.20f; }
     else if (snap.lockstep_active)   { lr = 0.26f; lg = 0.90f; lb = 0.38f; }
+    else if (snap.peer_connected)    { lr = 0.26f; lg = 0.86f; lb = 0.94f; }
     else if (!snap.bridge_connected) { lr = 0.55f; lg = 0.55f; lb = 0.55f; }
-    push_rect(px + 12.0f, py + 12.0f, 10.0f, 10.0f, lr, lg, lb, 1.0f, sw, sh);
 
-    char line1[128], line2[128], line3[128], line4[128];
-    snprintf(line1, sizeof(line1), "GTMF CO-OP [%s]  %s",
-             snap.bridge_connected ? (snap.is_host ? "HOST" : "CLIENT") : "SP/OFFLINE",
-             snap.status_line.c_str());
-    snprintf(line2, sizeof(line2), "PEER:%s  RTT:%ums  TURN:%u  SPD:%.1fx %s",
-             snap.peer_connected ? (snap.peer_name.empty() ? "LINKED" : snap.peer_name.c_str()) : "NONE",
-             snap.rtt_ms, snap.current_turn, snap.speed_x100 / 100.0f,
-             snap.paused ? "[PAUSED]" : (snap.stalled ? "[SYNCING]" : ""));
-    snprintf(line3, sizeof(line3), "SEED:%08X DT1:%08X ORD:%u/%u [F9 HUD F10 PAUSE ALT+CLK PING ALT+T]",
-             snap.battle_seed, snap.last_dt1_hash, snap.orders_sent, snap.orders_executed);
+    // Main Menu (opgame): sleek clickable [F6] CO-OP launcher pill (works even on direct Steam PLAY!)
+    if (show_main_menu_pill && !show_hud_card) {
+        float px = 14.0f, py = 44.0f, pw = 228.0f, ph = 28.0f;
+        g_pill_rect = {px, py, pw, ph};
+        bool hover = !g_menu_open.load() && g_pill_rect.contains(g_mouse_x, g_mouse_y);
+        push_rect(px + 2.0f, py + 2.0f, pw, ph, 0.0f, 0.0f, 0.0f, 0.45f, sw, sh);
+        push_rect(px, py, pw, ph, hover ? 0.12f : 0.07f, hover ? 0.15f : 0.09f, hover ? 0.13f : 0.08f, 0.90f, sw, sh);
+        push_rect(px, py, pw, 2.0f, 0.78f, 0.66f, 0.30f, hover ? 1.0f : 0.85f, sw, sh);
+        push_border(px, py, pw, ph, 1.0f, hover ? 0.88f : 0.38f, hover ? 0.74f : 0.44f, hover ? 0.34f : 0.34f, 0.85f, sw, sh);
+        push_rect(px + 10.0f, py + 9.0f, 10.0f, 10.0f, lr, lg, lb, 1.0f, sw, sh);
+        push_text(px + 28.0f, py + 9.0f, 1.35f, "[F6] CO-OP MENU", 0.96f, 0.97f, 0.91f, 1.0f, sw, sh);
+    } else if (show_hud_card) {
+        // Position cleanly below the game's top tactical toolbar (never overlapping icons)
+        float px = 12.0f;
+        float py = is_tac ? ((sh * 0.105f > 56.0f) ? (sh * 0.105f) : 56.0f) : 44.0f;
+        if (g_cfg.compact_hud && !snap.desync_detected && !show_deploy_bar) {
+            float pw = 492.0f, ph = 30.0f;
+            push_rect(px + 2.0f, py + 2.0f, pw, ph, 0.0f, 0.0f, 0.0f, 0.45f, sw, sh);
+            push_rect(px, py, pw, ph, 0.07f, 0.09f, 0.08f, 0.88f, sw, sh);
+            push_rect(px, py, pw, 2.0f, 0.56f, 0.64f, 0.44f, 0.95f, sw, sh);
+            push_border(px, py, pw, ph, 1.0f, 0.35f, 0.40f, 0.30f, 0.85f, sw, sh);
+            push_rect(px + 10.0f, py + 10.0f, 10.0f, 10.0f, lr, lg, lb, 1.0f, sw, sh);
+            char cline[128];
+            snprintf(cline, sizeof(cline), "CO-OP [%s] %s RTT:%ums T:%u %.1fx %s",
+                     snap.bridge_connected ? (snap.is_host ? "H" : "C") : "SP",
+                     snap.peer_connected ? (snap.peer_name.empty() ? "LINKED" : snap.peer_name.c_str()) : "WAIT",
+                     snap.rtt_ms, snap.current_turn, snap.speed_x100 / 100.0f,
+                     snap.paused ? "[PAU]" : "");
+            push_text(px + 26.0f, py + 10.0f, 1.25f, cline, 0.94f, 0.96f, 0.90f, 1.0f, sw, sh);
+            g_pill_rect = {px + pw - 96.0f, py + 4.0f, 90.0f, 22.0f};
+            bool h = !g_menu_open.load() && g_pill_rect.contains(g_mouse_x, g_mouse_y);
+            push_rect(g_pill_rect.x, g_pill_rect.y, g_pill_rect.w, g_pill_rect.h,
+                      h ? 0.24f : 0.14f, h ? 0.28f : 0.17f, h ? 0.20f : 0.14f, 0.95f, sw, sh);
+            push_border(g_pill_rect.x, g_pill_rect.y, g_pill_rect.w, g_pill_rect.h, 1.0f,
+                        0.78f, 0.66f, 0.30f, h ? 1.0f : 0.70f, sw, sh);
+            push_text_centered(g_pill_rect.x, g_pill_rect.y, g_pill_rect.w, g_pill_rect.h, 1.10f, "F6 MENU",
+                               0.96f, 0.94f, 0.84f, 1.0f, sw, sh);
+        } else {
+            float pw = 564.0f;
+            float ph = (snap.desync_detected || show_deploy_bar) ? 102.0f : 76.0f;
 
-    push_text(px + 28.0f, py + 10.0f, 1.45f, line1, 0.95f, 0.97f, 0.91f, 1.0f, sw, sh);
-    push_text(px + 12.0f, py + 32.0f, 1.25f, line2, 0.80f, 0.86f, 0.76f, 1.0f, sw, sh);
-    push_text(px + 12.0f, py + 52.0f, 1.15f, line3, 0.64f, 0.72f, 0.60f, 1.0f, sw, sh);
+            // Subtle drop shadow + dark military slate card + olive/brass header accent
+            push_rect(px + 3.0f, py + 3.0f, pw, ph, 0.0f, 0.0f, 0.0f, 0.45f, sw, sh);
+            push_rect(px, py, pw, ph, 0.07f, 0.09f, 0.08f, 0.88f, sw, sh);
+            push_rect(px, py, pw, 2.0f, 0.56f, 0.64f, 0.44f, 0.95f, sw, sh);
+            push_border(px, py, pw, ph, 1.0f, 0.35f, 0.40f, 0.30f, 0.85f, sw, sh);
+            push_rect(px + 12.0f, py + 12.0f, 10.0f, 10.0f, lr, lg, lb, 1.0f, sw, sh);
 
-    if (snap.desync_detected) {
-        push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, 0.58f, 0.08f, 0.08f, 0.96f, sw, sh);
-        snprintf(line4, sizeof(line4), "DESYNC T%u  HOST:%08X  CLIENT:%08X",
-                 snap.desync_turn, snap.desync_host_hash, snap.desync_client_hash);
-        push_text(px + 14.0f, py + 77.0f, 1.35f, line4, 1.0f, 0.94f, 0.94f, 1.0f, sw, sh);
-    } else if (show_deploy_bar) {
-        bool host_rdy   = snap.is_host ? snap.local_deploy_ready : snap.peer_deploy_ready;
-        bool client_rdy = snap.is_host ? snap.peer_deploy_ready  : snap.local_deploy_ready;
-        float br = snap.local_deploy_ready ? 0.14f : 0.24f;
-        float bg = snap.local_deploy_ready ? 0.34f : 0.22f;
-        float bb = snap.local_deploy_ready ? 0.16f : 0.10f;
-        push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, br, bg, bb, 0.94f, sw, sh);
-        snprintf(line4, sizeof(line4), "DEPLOY: HOST[%s]  CLIENT[%s]   [F8 %s]",
-                 host_rdy ? "READY" : "WAIT",
-                 client_rdy ? "READY" : "WAIT",
-                 snap.local_deploy_ready ? "UNREADY" : "READY UP");
-        push_text(px + 14.0f, py + 77.0f, 1.25f, line4, 0.96f, 0.96f, 0.88f, 1.0f, sw, sh);
+            char line1[128], line2[128], line3[128], line4[128];
+            snprintf(line1, sizeof(line1), "GTMF CO-OP [%s]  %s",
+                     snap.bridge_connected ? (snap.is_host ? "HOST" : "CLIENT") : "SP/OFFLINE",
+                     snap.status_line.c_str());
+            snprintf(line2, sizeof(line2), "PEER:%s  RTT:%ums  TURN:%u  SPD:%.1fx %s",
+                     snap.peer_connected ? (snap.peer_name.empty() ? "LINKED" : snap.peer_name.c_str()) : "NONE",
+                     snap.rtt_ms, snap.current_turn, snap.speed_x100 / 100.0f,
+                     snap.paused ? "[PAUSED]" : (snap.stalled ? "[SYNCING]" : ""));
+            snprintf(line3, sizeof(line3), "SEED:%08X DT1:%08X ORD:%u/%u [F6 MENU F9 HUD F10 PAUSE ALT+CLK PING]",
+                     snap.battle_seed, snap.last_dt1_hash, snap.orders_sent, snap.orders_executed);
+
+            push_text(px + 28.0f, py + 10.0f, 1.40f, line1, 0.95f, 0.97f, 0.91f, 1.0f, sw, sh);
+            push_text(px + 12.0f, py + 32.0f, 1.25f, line2, 0.80f, 0.86f, 0.76f, 1.0f, sw, sh);
+            push_text(px + 12.0f, py + 52.0f, 1.12f, line3, 0.64f, 0.72f, 0.60f, 1.0f, sw, sh);
+
+            // Clickable [F6 MENU] button integrated neatly at top-right of HUD card
+            g_pill_rect = {px + pw - 96.0f, py + 6.0f, 88.0f, 20.0f};
+            bool h = !g_menu_open.load() && g_pill_rect.contains(g_mouse_x, g_mouse_y);
+            push_rect(g_pill_rect.x, g_pill_rect.y, g_pill_rect.w, g_pill_rect.h,
+                      h ? 0.24f : 0.13f, h ? 0.28f : 0.16f, h ? 0.18f : 0.13f, 0.94f, sw, sh);
+            push_border(g_pill_rect.x, g_pill_rect.y, g_pill_rect.w, g_pill_rect.h, 1.0f,
+                        0.78f, 0.66f, 0.30f, h ? 1.0f : 0.68f, sw, sh);
+            push_text_centered(g_pill_rect.x, g_pill_rect.y, g_pill_rect.w, g_pill_rect.h, 1.05f, "F6 MENU",
+                               0.96f, 0.94f, 0.84f, 1.0f, sw, sh);
+
+            if (snap.desync_detected) {
+                push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, 0.58f, 0.08f, 0.08f, 0.96f, sw, sh);
+                snprintf(line4, sizeof(line4), "DESYNC T%u  HOST:%08X  CLIENT:%08X",
+                         snap.desync_turn, snap.desync_host_hash, snap.desync_client_hash);
+                push_text(px + 14.0f, py + 77.0f, 1.35f, line4, 1.0f, 0.94f, 0.94f, 1.0f, sw, sh);
+            } else if (show_deploy_bar) {
+                bool host_rdy   = snap.is_host ? snap.local_deploy_ready : snap.peer_deploy_ready;
+                bool client_rdy = snap.is_host ? snap.peer_deploy_ready  : snap.local_deploy_ready;
+                float br = snap.local_deploy_ready ? 0.14f : 0.24f;
+                float bg = snap.local_deploy_ready ? 0.34f : 0.22f;
+                float bb = snap.local_deploy_ready ? 0.16f : 0.10f;
+                push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, br, bg, bb, 0.94f, sw, sh);
+                snprintf(line4, sizeof(line4), "DEPLOY: HOST[%s]  CLIENT[%s]   [F8 %s]",
+                         host_rdy ? "READY" : "WAIT",
+                         client_rdy ? "READY" : "WAIT",
+                         snap.local_deploy_ready ? "UNREADY" : "READY UP");
+                push_text(px + 14.0f, py + 77.0f, 1.25f, line4, 0.96f, 0.96f, 0.88f, 1.0f, sw, sh);
+            }
+        }
     }
+
+    // Draw interactive In-Game Co-op Menu modal on top of everything
+    render_ingame_menu(snap, sw, sh);
 
     if (g_verts.empty()) return;
 
@@ -812,6 +1506,7 @@ void __fastcall Detour_RenderPrePresent(void* render_d3d11) {
 } // namespace
 
 bool init() {
+    if (g_hk_pre_present.installed) return true;
     // Hook basic_render.codelib's own pre-Present helper (+0x86680) instead of mutating
     // dxgi.dll's IDXGISwapChain vtable — 100% invisible to Steam Overlay (gameoverlayrenderer64.dll)
     // so it can NEVER trigger recursive Present/ResizeBuffers stack overflows in opgame or tacgame!
@@ -853,6 +1548,138 @@ void ensure_hwnd_tracked_early() {
     if (ctx.found) {
         track_game_hwnd(ctx.found);
     }
+}
+
+bool is_menu_open() {
+    return g_menu_open.load();
+}
+
+bool handle_wnd_msg(void* hwnd_ptr, unsigned int msg, uintptr_t wp, intptr_t lp) {
+    HWND hwnd = static_cast<HWND>(hwnd_ptr);
+    if (!hwnd) return false;
+
+    auto map_mouse = [&](intptr_t lparam, float& ox, float& oy) {
+        int raw_x = static_cast<int>(static_cast<short>(LOWORD(static_cast<DWORD>(lparam))));
+        int raw_y = static_cast<int>(static_cast<short>(HIWORD(static_cast<DWORD>(lparam))));
+        RECT crc{};
+        if (GetClientRect(hwnd, &crc) && (crc.right - crc.left) > 0 && (crc.bottom - crc.top) > 0) {
+            ox = static_cast<float>(raw_x) * (g_last_sw / static_cast<float>(crc.right - crc.left));
+            oy = static_cast<float>(raw_y) * (g_last_sh / static_cast<float>(crc.bottom - crc.top));
+        } else {
+            ox = static_cast<float>(raw_x);
+            oy = static_cast<float>(raw_y);
+        }
+    };
+
+    if (msg == WM_MOUSEMOVE) {
+        map_mouse(lp, g_mouse_x, g_mouse_y);
+        return g_menu_open.load();
+    }
+
+    // Clicking the [F6] CO-OP launcher pill opens the menu cleanly without clicking through to the game
+    if (!g_menu_open.load()) {
+        if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP) {
+            float mx = 0, my = 0;
+            map_mouse(lp, mx, my);
+            if (g_pill_rect.contains(mx, my)) {
+                if (msg == WM_LBUTTONDOWN) {
+                    auto snap = coop::LockstepManager::instance().get_hud_snapshot();
+                    set_menu_open(true, &snap);
+                }
+                return true;
+            }
+        }
+        if (msg == WM_KEYDOWN && wp == VK_F6) {
+            auto snap = coop::LockstepManager::instance().get_hud_snapshot();
+            set_menu_open(true, &snap);
+            g_f6_prev = true;
+            return true;
+        }
+        return false;
+    }
+
+    // Menu is OPEN: consume mouse & keyboard input so nothing leaks into the game behind it!
+    switch (msg) {
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK: {
+            map_mouse(lp, g_mouse_x, g_mouse_y);
+            g_mouse_down = true;
+            g_click_pending = true;
+            g_click_x = g_mouse_x;
+            g_click_y = g_mouse_y;
+            return true;
+        }
+        case WM_LBUTTONUP: {
+            map_mouse(lp, g_mouse_x, g_mouse_y);
+            g_mouse_down = false;
+            return true;
+        }
+        case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK:
+        case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MOUSEWHEEL:
+            return true;
+
+        case WM_KEYDOWN:
+        case WM_SYSKEYDOWN: {
+            if (wp == VK_ESCAPE || wp == VK_F6) {
+                set_menu_open(false);
+                g_f6_prev = (wp == VK_F6);
+                return true;
+            }
+            if (wp == VK_TAB && g_menu_tab == 0) {
+                g_active_field = (g_active_field + 1) % 3;
+                return true;
+            }
+            if (wp == VK_RETURN) {
+                if (g_active_field != -1) {
+                    save_menu_config();
+                    g_active_field = -1;
+                }
+                return true;
+            }
+            if (wp == 'V' && ((::GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0)) {
+                paste_clipboard_into_active_field();
+                return true;
+            }
+            if (wp == VK_BACK && g_active_field >= 0 && g_active_field <= 2) {
+                std::string& dst = (g_active_field == 0) ? g_cfg.player_name
+                                 : (g_active_field == 1) ? g_cfg.host_ip
+                                 : g_cfg.port_str;
+                if (!dst.empty()) {
+                    dst.pop_back();
+                    save_menu_config();
+                }
+                return true;
+            }
+            return true;
+        }
+        case WM_KEYUP:
+        case WM_SYSKEYUP:
+            return true;
+
+        case WM_CHAR: {
+            if (g_active_field >= 0 && g_active_field <= 2) {
+                char c = static_cast<char>(wp);
+                std::string& dst = (g_active_field == 0) ? g_cfg.player_name
+                                 : (g_active_field == 1) ? g_cfg.host_ip
+                                 : g_cfg.port_str;
+                size_t max_len = (g_active_field == 0) ? 24 : (g_active_field == 1 ? 45 : 5);
+                if (dst.size() < max_len) {
+                    bool ok = false;
+                    if (g_active_field == 2) ok = (c >= '0' && c <= '9');
+                    else if (g_active_field == 1) ok = ((c >= '0' && c <= '9') || c == '.' || c == ':' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-');
+                    else ok = (c >= 32 && c <= 126 && c != '"');
+                    if (ok) {
+                        dst.push_back(c);
+                        save_menu_config();
+                    }
+                }
+            }
+            return true;
+        }
+        default:
+            break;
+    }
+    return false;
 }
 
 void shutdown() {

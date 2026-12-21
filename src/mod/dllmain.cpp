@@ -41,22 +41,15 @@ void bootstrap_worker() {
     if (!g_running.load()) return;
 
     bool is_tacgame = (GetModuleHandleA("adv_interf.codelib") != nullptr);
-    // Start IPC client first so bridge_connected is already true before ThreadPoolInit / SetBattleSeed
+    // Start IPC client immediately (retries every 25ms in background)
     gtmf::coop::LockstepManager::instance().init(slot, is_tacgame);
-    // If launched in Co-op (GTMF_COOP_SLOT set or bridge pipe already listening), wait cleanly
-    // for IpcClient to attach before installing hooks & applying determinism patches!
-    {
-        char env_slot[32] = {};
-        bool coop_env = (GetEnvironmentVariableA("GTMF_COOP_SLOT", env_slot, sizeof(env_slot)) > 0);
-        char pipe_name[128];
-        snprintf(pipe_name, sizeof(pipe_name), "\\\\.\\pipe\\gtmf_coop_%d", slot);
-        int max_wait_iters = coop_env ? 200 : ((WaitNamedPipeA(pipe_name, 0) || GetLastError() == ERROR_SEM_TIMEOUT) ? 40 : 0);
-        for (int w = 0; w < max_wait_iters && !gtmf::coop::LockstepManager::instance().get_hud_snapshot().bridge_connected; ++w) {
-            Sleep(15);
-        }
-    }
+    // Install engine & overlay hooks IMMEDIATELY (<10ms) so RegisterClassExA, CreateWindowExA,
+    // native split-window sizing, and basic_render+0x86680 NEVER race against i_window startup!
     gtmf::engine::install_all_hooks(is_tacgame);
     gtmf::overlay::ensure_hwnd_tracked_early();
+    if (GetModuleHandleA("basic_render.codelib")) {
+        gtmf::overlay::init();
+    }
 
     // Hook basic_render.codelib pre-Present helper (zero dxgi.dll vtable mutation!)
     for (int i = 0; i < 200 && g_running.load(); ++i) {
