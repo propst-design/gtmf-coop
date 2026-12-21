@@ -40,9 +40,11 @@ void bootstrap_worker() {
     bool is_tacgame = false;
     gtmf::engine::install_all_hooks(is_tacgame);
     gtmf::coop::LockstepManager::instance().init(slot, is_tacgame);
+    gtmf::overlay::ensure_hwnd_subclassed_early();
 
     // Wait briefly for d3d11.dll before hooking SwapChain::Present
     for (int i = 0; i < 100 && g_running.load(); ++i) {
+        gtmf::overlay::ensure_hwnd_subclassed_early();
         if (GetModuleHandleA("d3d11.dll")) {
             Sleep(250);
             gtmf::overlay::init();
@@ -52,6 +54,7 @@ void bootstrap_worker() {
     }
 
     while (g_running.load()) {
+        gtmf::overlay::ensure_hwnd_subclassed_early();
         gtmf::engine::poll_background_actions();
         Sleep(50);
     }

@@ -105,6 +105,7 @@ uint16_t                g_speed_idx = 1; // 0=50, 1=100, 2=200
 HWND                    g_subclassed_hwnd = nullptr;
 WNDPROC                 g_orig_wndproc = nullptr;
 bool                    g_winpos_applied = false;
+std::mutex              g_hwnd_mtx;
 
 LRESULT CALLBACK Detour_GameWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     // Keep simulation & rendering alive when unfocused/alt-tabbed in Co-op!
@@ -117,13 +118,20 @@ LRESULT CALLBACK Detour_GameWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 void ensure_window_hooks(HWND hwnd) {
-    if (!hwnd) return;
+    if (!hwnd || !IsWindow(hwnd)) return;
+    std::lock_guard<std::mutex> lk(g_hwnd_mtx);
     engine::set_game_hwnd(hwnd);
     if (g_subclassed_hwnd != hwnd) {
         g_orig_wndproc = reinterpret_cast<WNDPROC>(
             SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&Detour_GameWndProc)));
         g_subclassed_hwnd = hwnd;
         LOG_INFO("Subclassed game HWND=%p to prevent unfocused pause in Co-op", hwnd);
+        // If another window already stole focus during startup before we subclassed,
+        // wake up the engine's activation flag without stealing desktop foreground focus!
+        auto snap = coop::LockstepManager::instance().get_hud_snapshot();
+        if (snap.bridge_connected && GetForegroundWindow() != hwnd) {
+            PostMessageA(hwnd, WM_ACTIVATEAPP, TRUE, 0);
+        }
     }
     if (!g_winpos_applied) {
         g_winpos_applied = true;
@@ -134,7 +142,7 @@ void ensure_window_hooks(HWND hwnd) {
                 LONG style = GetWindowLongA(hwnd, GWL_STYLE);
                 style = (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP | WS_VISIBLE | WS_BORDER;
                 SetWindowLongA(hwnd, GWL_STYLE, style);
-                SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+                SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE);
                 LOG_INFO("Applied GTMF_COOP_WINPOS=%d,%d,%d,%d to HWND=%p", x, y, w, h, hwnd);
             }
         }
@@ -259,6 +267,11 @@ void push_text(float x, float y, float scale, const char* txt, float r, float g,
 }
 
 void poll_hotkeys() {
+    // Only process hotkeys for the currently focused window (critical for 1-PC 2-instance testing!)
+    if (g_subclassed_hwnd && GetForegroundWindow() != g_subclassed_hwnd) {
+        g_f9_prev = g_f10_prev = g_f11_prev = false;
+        return;
+    }
     bool f9  = (GetAsyncKeyState(VK_F9)  & 0x8000) != 0;
     bool f10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
     bool f11 = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
@@ -464,6 +477,30 @@ bool init() {
     DestroyWindow(hwnd);
     UnregisterClassA(wc.lpszClassName, wc.hInstance);
     return ok;
+}
+
+void ensure_hwnd_subclassed_early() {
+    if (g_subclassed_hwnd) return;
+    struct FindCtx { DWORD pid; HWND found; } ctx{GetCurrentProcessId(), nullptr};
+    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<FindCtx*>(lp);
+        DWORD wpid = 0;
+        GetWindowThreadProcessId(h, &wpid);
+        if (wpid != c->pid || !IsWindowVisible(h) || GetWindow(h, GW_OWNER) != nullptr) return TRUE;
+        char cls[64] = {};
+        GetClassNameA(h, cls, sizeof(cls));
+        if (strcmp(cls, "GTMF_Coop_DummyD3D") == 0) return TRUE;
+        RECT rc{};
+        GetWindowRect(h, &rc);
+        if ((rc.right - rc.left) >= 300 && (rc.bottom - rc.top) >= 200) {
+            c->found = h;
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    if (ctx.found) {
+        ensure_window_hooks(ctx.found);
+    }
 }
 
 void shutdown() {
