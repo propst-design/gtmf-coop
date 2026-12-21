@@ -100,6 +100,7 @@ std::atomic<bool>       g_visible{true};
 bool                    g_f9_prev = false;
 bool                    g_f10_prev = false;
 bool                    g_f11_prev = false;
+bool                    g_user_toggled_hud = false;
 uint16_t                g_speed_idx = 1; // 0=50, 1=100, 2=200
 
 HWND                    g_subclassed_hwnd = nullptr;
@@ -276,7 +277,10 @@ void poll_hotkeys() {
     bool f10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
     bool f11 = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
 
-    if (f9 && !g_f9_prev)   g_visible.store(!g_visible.load());
+    if (f9 && !g_f9_prev) {
+        g_user_toggled_hud = true;
+        g_visible.store(!g_visible.load());
+    }
     if (f10 && !g_f10_prev) coop::LockstepManager::instance().request_pause_toggle();
     if (f11 && !g_f11_prev) {
         static const uint16_t speeds[3] = {50, 100, 200};
@@ -300,9 +304,15 @@ void render_hud(IDXGISwapChain* sc) {
     float sh = static_cast<float>(desc.BufferDesc.Height ? desc.BufferDesc.Height : 720);
 
     auto snap = coop::LockstepManager::instance().get_hud_snapshot();
+    // Stay invisible in offline Single-Player unless the user explicitly toggles F9
+    if (!snap.bridge_connected && !g_user_toggled_hud) return;
 
     g_verts.clear();
-    float px = 14.0f, py = 26.0f, pw = 510.0f, ph = snap.desync_detected ? 108.0f : 82.0f;
+    // Position cleanly below the game's top tactical toolbar (never overlapping icons)
+    float px = 12.0f;
+    float py = (sh * 0.105f > 56.0f) ? (sh * 0.105f) : 56.0f;
+    float pw = 496.0f;
+    float ph = snap.desync_detected ? 102.0f : 76.0f;
 
     // Subtle drop shadow + dark military slate card + olive/brass header accent
     push_rect(px + 3.0f, py + 3.0f, pw, ph, 0.0f, 0.0f, 0.0f, 0.45f, sw, sh);
@@ -330,15 +340,15 @@ void render_hud(IDXGISwapChain* sc) {
     snprintf(line3, sizeof(line3), "SEED:%08X  DT1:%08X  ORD:%u/%u  [F9 HUD  F10 PAUSE  F11 SPD]",
              snap.battle_seed, snap.last_dt1_hash, snap.orders_sent, snap.orders_executed);
 
-    push_text(px + 30.0f, py + 11.0f, 1.5f, line1, 0.95f, 0.97f, 0.91f, 1.0f, sw, sh);
-    push_text(px + 12.0f, py + 35.0f, 1.3f, line2, 0.80f, 0.86f, 0.76f, 1.0f, sw, sh);
-    push_text(px + 12.0f, py + 56.0f, 1.2f, line3, 0.64f, 0.72f, 0.60f, 1.0f, sw, sh);
+    push_text(px + 28.0f, py + 10.0f, 1.45f, line1, 0.95f, 0.97f, 0.91f, 1.0f, sw, sh);
+    push_text(px + 12.0f, py + 32.0f, 1.25f, line2, 0.80f, 0.86f, 0.76f, 1.0f, sw, sh);
+    push_text(px + 12.0f, py + 52.0f, 1.15f, line3, 0.64f, 0.72f, 0.60f, 1.0f, sw, sh);
 
     if (snap.desync_detected) {
-        push_rect(px + 8.0f, py + 76.0f, pw - 16.0f, 24.0f, 0.58f, 0.08f, 0.08f, 0.96f, sw, sh);
+        push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, 0.58f, 0.08f, 0.08f, 0.96f, sw, sh);
         snprintf(line4, sizeof(line4), "DESYNC T%u  HOST:%08X  CLIENT:%08X",
                  snap.desync_turn, snap.desync_host_hash, snap.desync_client_hash);
-        push_text(px + 14.0f, py + 82.0f, 1.4f, line4, 1.0f, 0.94f, 0.94f, 1.0f, sw, sh);
+        push_text(px + 14.0f, py + 77.0f, 1.35f, line4, 1.0f, 0.94f, 0.94f, 1.0f, sw, sh);
     }
 
     if (g_verts.empty()) return;
