@@ -29,6 +29,7 @@ namespace rva {
     constexpr uintptr_t INTERF_SERIALIZE_PHASE    = 0x15090; // void (intereff, uint8_t is_end_placement)
     constexpr uintptr_t INTERF_DO_END_PLACEMENT   = 0x154F0; // stolen = 16 bytes
     constexpr uintptr_t INTERF_DO_START_BATTLE    = 0x15580; // stolen = 16 bytes
+    constexpr uintptr_t INTERF_FRAME_UPDATE       = 0x545B0; // stolen = 18 bytes (guaranteed Frame-1 capture)
 
     constexpr size_t    INTERF_OFF_CTRLTIMER      = 0x288;
     constexpr size_t    INTERF_OFF_TACTICS        = 0x2F8;

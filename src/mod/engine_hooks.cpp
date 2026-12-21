@@ -32,6 +32,18 @@ hook::InlineHook g_hk_issue_order;
 hook::InlineHook g_hk_issue_bg_order;
 hook::InlineHook g_hk_end_placement;
 hook::InlineHook g_hk_start_battle;
+hook::InlineHook g_hk_interf_update;
+
+HANDLE g_tacplc_mutex = nullptr;
+struct ScopedTacPlcLock {
+    ScopedTacPlcLock() {
+        if (!g_tacplc_mutex) g_tacplc_mutex = CreateMutexA(nullptr, FALSE, "Local\\GTMF_Coop_TacPlc_Lock");
+        if (g_tacplc_mutex) WaitForSingleObject(g_tacplc_mutex, 5000);
+    }
+    ~ScopedTacPlcLock() {
+        if (g_tacplc_mutex) ReleaseMutex(g_tacplc_mutex);
+    }
+};
 
 // Live engine singleton pointers
 void* g_objman    = nullptr;
@@ -63,6 +75,7 @@ using SerializeOrder_t = void(__fastcall*)(void* intereff, uint8_t play_snd, voi
 using ReplayEvent_t    = void(__fastcall*)(void* intereff, const void* data, uint32_t size);
 using SerializePhase_t = void(__fastcall*)(void* intereff, uint8_t is_end_placement);
 using PhaseFn_t        = uint8_t(__fastcall*)(void* intereff);
+using InterfUpdate_t   = void(__fastcall*)(void* intereff, float dt);
 
 // Thread-local capture/replay guards (sim runs on main thread)
 thread_local bool     tl_capturing_order   = false;
@@ -276,7 +289,15 @@ void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
                 }
             }
             if (!ev.empty()) {
-                replay_fn(g_intereff, ev.data(), static_cast<uint32_t>(ev.size()));
+                uint32_t kind = 0;
+                if (ev.size() >= 4) memcpy(&kind, ev.data(), 4);
+                if (kind == 2) {
+                    ScopedTacPlcLock plc_lock;
+                    LOG_INFO("Replaying DT3d phase/placement event (%zu bytes) on turn %u", ev.size(), turn.turn_id);
+                    replay_fn(g_intereff, ev.data(), static_cast<uint32_t>(ev.size()));
+                } else {
+                    replay_fn(g_intereff, ev.data(), static_cast<uint32_t>(ev.size()));
+                }
             }
         }
     }
@@ -369,12 +390,25 @@ void __fastcall Detour_IssueBgOrder(void* intereff) {
     orig(intereff);
 }
 
+void __fastcall Detour_InterfUpdate(void* intereff, float dt) {
+    if (g_intereff != intereff) {
+        g_intereff = intereff;
+        LOG_INFO("Captured i_intereff=%p on Frame-1 update", intereff);
+        ensure_tactics_vt_hooked(intereff);
+        void* ct = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(intereff) + rva::INTERF_OFF_CTRLTIMER);
+        ensure_ctrltimer_vt_hooked(ct);
+    }
+    auto orig = reinterpret_cast<InterfUpdate_t>(g_hk_interf_update.trampoline);
+    orig(intereff, dt);
+}
+
 uint8_t __fastcall Detour_DoEndPlacement(void* intereff) {
     g_intereff = intereff;
     uint8_t replaying = *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(intereff) + rva::INTERF_OFF_REPLAYING_FLAG);
     if (coop::LockstepManager::instance().is_lockstep_active() && !replaying && !tl_in_lockstep_tick) {
         LOG_INFO("Intercepted local End Placement in Co-op mode");
         if (coop::LockstepManager::instance().is_host()) {
+            ScopedTacPlcLock plc_lock;
             auto ser_phase = reinterpret_cast<SerializePhase_t>(g_adv_interf + rva::INTERF_SERIALIZE_PHASE);
             tl_capturing_phase = true;
             tl_phase_is_end_plc = true;
@@ -394,6 +428,7 @@ uint8_t __fastcall Detour_DoStartBattle(void* intereff) {
     if (coop::LockstepManager::instance().is_lockstep_active() && !replaying && !tl_in_lockstep_tick) {
         LOG_INFO("Intercepted local Start Battle in Co-op mode");
         if (coop::LockstepManager::instance().is_host()) {
+            ScopedTacPlcLock plc_lock;
             auto ser_phase = reinterpret_cast<SerializePhase_t>(g_adv_interf + rva::INTERF_SERIALIZE_PHASE);
             tl_capturing_phase = true;
             tl_phase_is_end_plc = false;
@@ -520,6 +555,10 @@ bool install_all_hooks(bool& out_is_tacgame) {
             g_hk_start_battle,
             reinterpret_cast<void*>(g_adv_interf + rva::INTERF_DO_START_BATTLE),
             reinterpret_cast<void*>(&Detour_DoStartBattle), 16);
+        ok &= hook::install_inline(
+            g_hk_interf_update,
+            reinterpret_cast<void*>(g_adv_interf + rva::INTERF_FRAME_UPDATE),
+            reinterpret_cast<void*>(&Detour_InterfUpdate), 18);
     }
 
     LOG_INFO("Engine hooks install result: %s", ok ? "ALL OK" : "PARTIAL/FAILED");
@@ -527,6 +566,7 @@ bool install_all_hooks(bool& out_is_tacgame) {
 }
 
 void remove_all_hooks() {
+    hook::remove_inline(g_hk_interf_update);
     hook::remove_inline(g_hk_start_battle);
     hook::remove_inline(g_hk_end_placement);
     hook::remove_inline(g_hk_issue_bg_order);

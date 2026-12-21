@@ -248,19 +248,22 @@ void render_hud(IDXGISwapChain* sc) {
     auto snap = coop::LockstepManager::instance().get_hud_snapshot();
 
     g_verts.clear();
-    float px = 14.0f, py = 14.0f, pw = 390.0f, ph = snap.desync_detected ? 102.0f : 78.0f;
+    float px = 14.0f, py = 26.0f, pw = 510.0f, ph = snap.desync_detected ? 108.0f : 82.0f;
 
-    // Military dark slate translucent card + olive/gold border
-    push_rect(px, py, pw, ph, 0.08f, 0.10f, 0.09f, 0.84f, sw, sh);
-    push_rect(px, py, pw, 2.0f, 0.52f, 0.60f, 0.42f, 0.95f, sw, sh);
+    // Subtle drop shadow + dark military slate card + olive/brass header accent
+    push_rect(px + 3.0f, py + 3.0f, pw, ph, 0.0f, 0.0f, 0.0f, 0.45f, sw, sh);
+    push_rect(px, py, pw, ph, 0.07f, 0.09f, 0.08f, 0.88f, sw, sh);
+    push_rect(px, py, pw, 2.0f, 0.56f, 0.64f, 0.44f, 0.95f, sw, sh);
     push_rect(px, py + ph - 1.0f, pw, 1.0f, 0.35f, 0.40f, 0.30f, 0.85f, sw, sh);
+    push_rect(px, py, 1.0f, ph, 0.35f, 0.40f, 0.30f, 0.85f, sw, sh);
+    push_rect(px + pw - 1.0f, py, 1.0f, ph, 0.35f, 0.40f, 0.30f, 0.85f, sw, sh);
 
     // Status LED
-    float lr = 0.85f, lg = 0.65f, lb = 0.20f; // amber = waiting
-    if (snap.desync_detected)      { lr = 0.95f; lg = 0.20f; lb = 0.20f; }
-    else if (snap.lockstep_active) { lr = 0.25f; lg = 0.88f; lb = 0.35f; }
+    float lr = 0.90f, lg = 0.68f, lb = 0.22f; // amber = waiting
+    if (snap.desync_detected)        { lr = 0.96f; lg = 0.20f; lb = 0.20f; }
+    else if (snap.lockstep_active)   { lr = 0.26f; lg = 0.90f; lb = 0.38f; }
     else if (!snap.bridge_connected) { lr = 0.55f; lg = 0.55f; lb = 0.55f; }
-    push_rect(px + 10.0f, py + 11.0f, 9.0f, 9.0f, lr, lg, lb, 1.0f, sw, sh);
+    push_rect(px + 12.0f, py + 12.0f, 10.0f, 10.0f, lr, lg, lb, 1.0f, sw, sh);
 
     char line1[128], line2[128], line3[128], line4[128];
     snprintf(line1, sizeof(line1), "GTMF CO-OP [%s]  %s",
@@ -270,18 +273,18 @@ void render_hud(IDXGISwapChain* sc) {
              snap.peer_connected ? (snap.peer_name.empty() ? "LINKED" : snap.peer_name.c_str()) : "NONE",
              snap.rtt_ms, snap.current_turn, snap.speed_x100 / 100.0f,
              snap.paused ? "[PAUSED]" : (snap.stalled ? "[SYNCING]" : ""));
-    snprintf(line3, sizeof(line3), "SEED:%08X  DT1:%08X  ORD:%u/%u  [F9 HUD F10 PAUSE]",
+    snprintf(line3, sizeof(line3), "SEED:%08X  DT1:%08X  ORD:%u/%u  [F9 HUD  F10 PAUSE  F11 SPD]",
              snap.battle_seed, snap.last_dt1_hash, snap.orders_sent, snap.orders_executed);
 
-    push_text(px + 26.0f, py + 10.0f, 1.4f, line1, 0.94f, 0.96f, 0.90f, 1.0f, sw, sh);
-    push_text(px + 10.0f, py + 32.0f, 1.25f, line2, 0.78f, 0.84f, 0.74f, 1.0f, sw, sh);
-    push_text(px + 10.0f, py + 52.0f, 1.15f, line3, 0.62f, 0.70f, 0.58f, 1.0f, sw, sh);
+    push_text(px + 30.0f, py + 11.0f, 1.5f, line1, 0.95f, 0.97f, 0.91f, 1.0f, sw, sh);
+    push_text(px + 12.0f, py + 35.0f, 1.3f, line2, 0.80f, 0.86f, 0.76f, 1.0f, sw, sh);
+    push_text(px + 12.0f, py + 56.0f, 1.2f, line3, 0.64f, 0.72f, 0.60f, 1.0f, sw, sh);
 
     if (snap.desync_detected) {
-        push_rect(px + 6.0f, py + 72.0f, pw - 12.0f, 22.0f, 0.55f, 0.08f, 0.08f, 0.95f, sw, sh);
-        snprintf(line4, sizeof(line4), "DESYNC T%u H:%08X C:%08X",
+        push_rect(px + 8.0f, py + 76.0f, pw - 16.0f, 24.0f, 0.58f, 0.08f, 0.08f, 0.96f, sw, sh);
+        snprintf(line4, sizeof(line4), "DESYNC T%u  HOST:%08X  CLIENT:%08X",
                  snap.desync_turn, snap.desync_host_hash, snap.desync_client_hash);
-        push_text(px + 12.0f, py + 77.0f, 1.3f, line4, 1.0f, 0.92f, 0.92f, 1.0f, sw, sh);
+        push_text(px + 14.0f, py + 82.0f, 1.4f, line4, 1.0f, 0.94f, 0.94f, 1.0f, sw, sh);
     }
 
     if (g_verts.empty()) return;
