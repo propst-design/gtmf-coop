@@ -71,12 +71,15 @@ void LockstepManager::request_deploy_ready() {
 
 bool LockstepManager::pop_next_turn(CommittedTurn& out_turn) {
     std::lock_guard<std::mutex> lk(m_mtx);
+    uint64_t now = GetTickCount64();
     if (m_committed_turns.empty()) {
-        m_hud.stalled = m_lockstep_active.load();
+        // Only display [SYNCING] if genuinely stalled >200ms (not between normal 50ms steps at 150 FPS)
+        m_hud.stalled = m_lockstep_active.load() && (m_last_turn_tick_ms != 0) && ((now - m_last_turn_tick_ms) > 200);
         return false;
     }
     out_turn = std::move(m_committed_turns.front());
     m_committed_turns.pop_front();
+    m_last_turn_tick_ms = now;
     m_hud.stalled = false;
     m_hud.current_turn = out_turn.turn_id;
     m_hud.paused = out_turn.paused;
@@ -114,6 +117,17 @@ void LockstepManager::on_battle_seed_observed(uint32_t seed) {
     if (m_is_host.load() && m_ipc.is_connected()) {
         m_ipc.send(proto::MsgType::BattleSeedSync, &seed, sizeof(seed));
     }
+}
+
+void LockstepManager::on_battle_loaded() {
+    if (!m_battle_loaded_sent.exchange(true)) {
+        LOG_INFO("Map & i_intereff loaded -> sending BattleLoaded ready signal to bridge");
+        m_ipc.send(proto::MsgType::BattleLoaded, nullptr, 0);
+    }
+}
+
+bool LockstepManager::consume_pending_start_battle_trigger() {
+    return m_pending_start_battle.exchange(false);
 }
 
 void LockstepManager::on_host_launching_tacgame(const std::string& tac_image_path, uint32_t seed) {
@@ -256,6 +270,11 @@ void LockstepManager::on_ipc_message(proto::MsgType type, const uint8_t* data, s
         if (off + chunk_len <= m_tac_recv_buf.size()) {
             memcpy(m_tac_recv_buf.data() + off, data + 4, chunk_len);
         }
+        break;
+    }
+    case proto::MsgType::StartBattleGo: {
+        LOG_INFO("Received StartBattleGo trigger from bridge");
+        m_pending_start_battle.store(true);
         break;
     }
     case proto::MsgType::TacImageEnd: {

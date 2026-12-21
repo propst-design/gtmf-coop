@@ -27,11 +27,12 @@ enum class MsgType : uint16_t {
     TacImageEnd         = 12,  // launch_cmd / trigger client launch
     ProcessAttached     = 13,  // mod -> bridge: pid, is_tacgame (0=opgame, 1=tacgame)
     BattleSeedSync      = 14,  // host -> client: uint32_t battle_seed
+    BattleLoaded        = 15,  // mod -> bridge -> peer: Frame-1 i_intereff ready (map load done!)
 
     // Deployment & Phase Sync
     DeployReady         = 20,  // player_id, ready_bool
     PlacementBlob       = 21,  // raw DT3d event_kind=2 payload (tacplc_image + RNG generators)
-    StartBattleGo       = 22,  // host -> client: start lockstep Frame 0
+    StartBattleGo       = 22,  // bridge -> host mod: trigger synchronized EndPlacement / StartBattle
 
     // Real-time Lockstep Combat
     LocalOrderCaptured  = 30,  // mod -> bridge: raw DT3 event_kind=1 payload from adv_interf!0x14520

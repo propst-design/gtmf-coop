@@ -50,12 +50,15 @@ public:
     std::string player_name = "Player";
     uint32_t step_ms = DEFAULT_STEP_MS;
     uint32_t input_delay = DEFAULT_INPUT_DELAY_TURNS;
+    uint32_t auto_start_turn = 0; // optional automated test trigger (0 = disabled)
 
     std::atomic<bool> running{true};
     std::atomic<bool> peer_connected{false};
     std::atomic<bool> local_pipe_connected{false};
     std::atomic<bool> local_in_tac{false};
     std::atomic<bool> peer_in_tac{false};
+    std::atomic<bool> local_battle_loaded{false};
+    std::atomic<bool> peer_battle_loaded{false};
     std::atomic<uint32_t> rtt_ms{0};
 
     std::mutex mtx;
@@ -95,7 +98,7 @@ public:
         PeerStatusPayload st{};
         st.role = is_host ? 0 : 1;
         st.peer_connected = peer_connected.load() ? 1 : 0;
-        st.peer_in_tac = peer_in_tac.load() ? 1 : 0;
+        st.peer_in_tac = (local_battle_loaded.load() && peer_battle_loaded.load()) ? 1 : 0;
         st.rtt_ms = rtt_ms.load();
         st.step_ms = step_ms;
         st.input_delay = input_delay;
@@ -117,12 +120,12 @@ public:
         desired_speed = 100;
         last_local_hash = 0;
         last_local_hash_turn = 0xFFFFFFFFu;
-        lockstep_running = (peer_connected.load() && local_in_tac.load() && peer_in_tac.load());
+        lockstep_running = (peer_connected.load() && local_battle_loaded.load() && peer_battle_loaded.load());
         if (lockstep_running) {
-            printf("[CO-OP] Both peers in Tactical Battle -> LOCKSTEP STARTING (step=%ums, delay=%u turns)\n",
+            printf("[CO-OP] Both peers finished loading -> LOCKSTEP STARTING (step=%ums, delay=%u turns)\n",
                    step_ms, input_delay);
             LOG_INFO("Lockstep session started (step=%ums, delay=%u)", step_ms, input_delay);
-            // Pre-seed initial empty turns 0..input_delay-1 so lockstep starts smoothly with zero initial stall
+            // Pre-seed initial empty turns 0..input_delay-1 so lockstep starts smoothly
             for (uint32_t t = 0; t < input_delay; ++t) {
                 TurnBundle& b = turns[t];
                 b.has_host = true;
@@ -131,6 +134,7 @@ public:
                 b.speed_x100 = 100;
             }
             next_send_turn = input_delay;
+            try_commit_turns_locked();
         }
     }
 
@@ -177,7 +181,7 @@ public:
             NetMsg m{MsgType::DesyncAlert, std::vector<uint8_t>(sizeof(dp))};
             memcpy(m.payload.data(), &dp, sizeof(dp));
             pipe_outbox.push_back(std::move(m));
-        } else if ((turn_id % 100) == 0 && lh != 0) {
+        } else if ((turn_id % 20) == 0 && lh != 0) {
             printf("[SYNC OK] Turn %u DT1=0x%08X (RTT=%ums)\n", turn_id, lh, rtt_ms.load());
         }
         local_hashes.erase(it_l);
@@ -224,8 +228,10 @@ public:
             {
                 std::lock_guard<std::mutex> lk(mtx);
                 if (lockstep_running) {
-                    // Don't get more than (input_delay + 4) turns ahead of commit
-                    if (next_send_turn <= next_commit_turn + input_delay + 2) {
+                    // Gate against actual executed turn so bridge never runs ahead of a slow client
+                    uint32_t exec_ref = (last_local_hash_turn == 0xFFFFFFFFu) ? 0 : (last_local_hash_turn + 1);
+                    uint32_t limit = (exec_ref < next_commit_turn ? exec_ref : next_commit_turn) + input_delay + 2;
+                    if (next_send_turn <= limit) {
                         uint32_t t = next_send_turn++;
                         auto evs = std::move(pending_local_events);
                         pending_local_events.clear();
@@ -248,6 +254,11 @@ public:
                         }
                         peer_outbox.push_back({MsgType::TurnInput, std::move(pkt)});
                         try_commit_turns_locked();
+
+                        if (is_host && auto_start_turn > 0 && t == auto_start_turn) {
+                            printf("[CO-OP] Auto-triggering synchronized End Placement + Start Battle at turn %u\n", t);
+                            pipe_outbox.push_back({MsgType::StartBattleGo, {}});
+                        }
                     }
                 }
             }
@@ -261,8 +272,20 @@ public:
             if (len < sizeof(ProcessAttachedPayload)) break;
             const auto* p = reinterpret_cast<const ProcessAttachedPayload*>(data);
             local_in_tac.store(p->is_tacgame != 0);
+            local_battle_loaded.store(false);
             printf("[MOD] Attached PID=%u mode=%s\n", p->pid, p->is_tacgame ? "TACGAME" : "OPGAME");
             queue_peer(MsgType::ProcessAttached, data, len);
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                reset_lockstep_session_locked();
+            }
+            push_status_to_mod();
+            break;
+        }
+        case MsgType::BattleLoaded: {
+            local_battle_loaded.store(true);
+            printf("[MOD] Local battle loaded (Frame 1 ready)!\n");
+            queue_peer(MsgType::BattleLoaded, nullptr, 0);
             {
                 std::lock_guard<std::mutex> lk(mtx);
                 reset_lockstep_session_locked();
@@ -296,6 +319,8 @@ public:
         case MsgType::TurnDone: {
             if (len < sizeof(TurnDonePayload)) break;
             const auto* td = reinterpret_cast<const TurnDonePayload*>(data);
+            // Forward exact (turn_id, dt1_hash) peer-to-peer for 1-to-1 per-turn verification!
+            queue_peer(MsgType::TurnDone, data, len);
             std::lock_guard<std::mutex> lk(mtx);
             last_local_hash = td->dt1_hash;
             last_local_hash_turn = td->turn_id;
@@ -348,12 +373,31 @@ public:
             if (len < sizeof(ProcessAttachedPayload)) break;
             const auto* p = reinterpret_cast<const ProcessAttachedPayload*>(data);
             peer_in_tac.store(p->is_tacgame != 0);
+            peer_battle_loaded.store(false);
             printf("[NET] Peer switched to %s\n", p->is_tacgame ? "TACGAME" : "OPGAME");
             {
                 std::lock_guard<std::mutex> lk(mtx);
                 reset_lockstep_session_locked();
             }
             push_status_to_mod();
+            break;
+        }
+        case MsgType::BattleLoaded: {
+            peer_battle_loaded.store(true);
+            printf("[NET] Peer battle loaded (Frame 1 ready)!\n");
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                reset_lockstep_session_locked();
+            }
+            push_status_to_mod();
+            break;
+        }
+        case MsgType::TurnDone: {
+            if (len < sizeof(TurnDonePayload)) break;
+            const auto* td = reinterpret_cast<const TurnDonePayload*>(data);
+            std::lock_guard<std::mutex> lk(mtx);
+            remote_hashes[td->turn_id] = td->dt1_hash;
+            check_hash_locked(td->turn_id);
             break;
         }
         case MsgType::LocalControlReq: {
@@ -391,11 +435,6 @@ public:
                 b.speed_x100 = hdr->speed_x100;
                 b.host_prev_hash = hdr->prev_turn_hash;
                 b.host_events = std::move(evs);
-            }
-            if (hdr->turn_id > 0 && hdr->prev_turn_hash != 0) {
-                uint32_t hash_turn = hdr->turn_id - 1;
-                remote_hashes[hash_turn] = hdr->prev_turn_hash;
-                check_hash_locked(hash_turn);
             }
             try_commit_turns_locked();
             break;
@@ -451,6 +490,9 @@ public:
         if (local_pipe_connected.load()) {
             ProcessAttachedPayload ap{GetCurrentProcessId(), static_cast<uint8_t>(local_in_tac.load() ? 1 : 0), {}};
             queue_peer(MsgType::ProcessAttached, &ap, sizeof(ap));
+            if (local_battle_loaded.load()) {
+                queue_peer(MsgType::BattleLoaded, nullptr, 0);
+            }
         }
         push_status_to_mod();
 
@@ -493,6 +535,7 @@ public:
 
         peer_connected.store(false);
         peer_in_tac.store(false);
+        peer_battle_loaded.store(false);
         {
             std::lock_guard<std::mutex> lk(mtx);
             lockstep_running = false;
@@ -639,6 +682,7 @@ int main(int argc, char** argv) {
         else if (a == "--name" && i + 1 < argc) b.player_name = argv[++i];
         else if (a == "--step" && i + 1 < argc) b.step_ms = static_cast<uint32_t>(atoi(argv[++i]));
         else if (a == "--delay" && i + 1 < argc) b.input_delay = static_cast<uint32_t>(atoi(argv[++i]));
+        else if (a == "--auto-start-turn" && i + 1 < argc) b.auto_start_turn = static_cast<uint32_t>(atoi(argv[++i]));
     }
     if (b.player_name == "Player") b.player_name = b.is_host ? "Host" : "Client";
 
@@ -671,6 +715,9 @@ int main(int argc, char** argv) {
                    b.local_in_tac.load(), b.peer_in_tac.load(),
                    b.lockstep_running ? 1 : 0, b.next_commit_turn, b.rtt_ms.load(),
                    b.desired_paused ? 1 : 0, b.desired_speed / 100.0f);
+        } else if (line == "start" && b.is_host) {
+            printf("[HOST] Triggering synchronized End Placement + Start Battle...\n");
+            b.queue_pipe(MsgType::StartBattleGo, nullptr, 0);
         } else if (line == "pause") {
             LocalControlPayload c{1, 0, 0};
             b.handle_mod_msg(MsgType::LocalControlReq, reinterpret_cast<uint8_t*>(&c), sizeof(c));

@@ -72,6 +72,8 @@ public:
     void on_turn_executed(uint32_t turn_id, uint32_t dt1_hash, uint32_t sim_time_ms);
     void on_sp_diag_tick(uint32_t dt1_hash);
     void on_battle_seed_observed(uint32_t seed);
+    void on_battle_loaded();
+    bool consume_pending_start_battle_trigger();
 
     // Called from opgame CreateProcessA hook when Host launches tacgame
     void on_host_launching_tacgame(const std::string& tac_image_path, uint32_t seed);
@@ -93,6 +95,9 @@ private:
     std::atomic<bool> m_has_synced_seed{false};
     std::atomic<uint32_t> m_synced_seed{0};
     std::atomic<bool> m_pending_client_launch{false};
+    std::atomic<bool> m_battle_loaded_sent{false};
+    std::atomic<bool> m_pending_start_battle{false};
+    uint64_t m_last_turn_tick_ms = 0;
 
     mutable std::mutex m_mtx;
     std::deque<CommittedTurn> m_committed_turns;

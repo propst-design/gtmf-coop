@@ -90,6 +90,7 @@ std::atomic<bool> g_objman_vt_hooked{false};
 std::atomic<bool> g_ct_vt_hooked{false};
 std::atomic<bool> g_tac_vt_hooked{false};
 std::atomic<uint32_t> g_sim_time_ms{0};
+std::atomic<uint16_t> g_last_sent_speed{100};
 
 // IAT hook for base_shell!CreateProcessA (to sync tacgame_image.cfgpack on opgame -> tacgame)
 using CreateProcessA_t = BOOL(WINAPI*)(LPCSTR, LPSTR, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES,
@@ -165,8 +166,11 @@ void __fastcall Detour_CtrltimerSetPaused(void* ct, uint8_t paused) {
 void __fastcall Detour_CtrltimerSetSpeed(void* ct, float speed) {
     if (coop::LockstepManager::instance().is_lockstep_active() && !tl_in_lockstep_tick) {
         uint16_t sp = static_cast<uint16_t>(speed * 100.0f + 0.5f);
-        LOG_INFO("Local speed request (%.2fx) forwarded to lockstep bridge", speed);
-        coop::LockstepManager::instance().request_speed_set(sp);
+        if (sp > 0 && sp != g_last_sent_speed.load()) {
+            g_last_sent_speed.store(sp);
+            LOG_INFO("Local speed change (%.2fx) forwarded to lockstep bridge", speed);
+            coop::LockstepManager::instance().request_speed_set(sp);
+        }
         return;
     }
     g_orig_set_speed(ct, speed);
@@ -271,6 +275,7 @@ void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
     uint8_t* paused_ptr = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(ct) + 0x298);
     *paused_ptr = turn.paused ? 1 : 0;
     if (g_orig_set_speed && turn.speed_x100 > 0) {
+        g_last_sent_speed.store(turn.speed_x100);
         g_orig_set_speed(ct, static_cast<float>(turn.speed_x100) / 100.0f);
     }
 
@@ -397,6 +402,19 @@ void __fastcall Detour_InterfUpdate(void* intereff, float dt) {
         ensure_tactics_vt_hooked(intereff);
         void* ct = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(intereff) + rva::INTERF_OFF_CTRLTIMER);
         ensure_ctrltimer_vt_hooked(ct);
+        coop::LockstepManager::instance().on_battle_loaded();
+    }
+    if (coop::LockstepManager::instance().is_host() &&
+        coop::LockstepManager::instance().consume_pending_start_battle_trigger()) {
+        LOG_INFO("Host executing synchronized End Placement + Start Battle trigger");
+        ScopedTacPlcLock plc_lock;
+        auto ser_phase = reinterpret_cast<SerializePhase_t>(g_adv_interf + rva::INTERF_SERIALIZE_PHASE);
+        tl_capturing_phase = true;
+        tl_phase_is_end_plc = true;
+        ser_phase(intereff, 1); // DT3d phase=1 (end of placement + RNG snapshot)
+        tl_phase_is_end_plc = false;
+        ser_phase(intereff, 0); // DT3d phase=2 (start of battle)
+        tl_capturing_phase = false;
     }
     auto orig = reinterpret_cast<InterfUpdate_t>(g_hk_interf_update.trampoline);
     orig(intereff, dt);
