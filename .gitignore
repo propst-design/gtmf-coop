@@ -1,0 +1,11 @@
+build/
+logs/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.exe
+*.dll
+*.log
+gtmf_coop.ini

@@ -1,0 +1,685 @@
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+#include "../common/protocol.h"
+#include "../common/log.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <atomic>
+#include <chrono>
+#include <iostream>
+
+#pragma comment(lib, "ws2_32.lib")
+
+using namespace gtmf::proto;
+
+namespace {
+
+struct NetMsg {
+    MsgType type;
+    std::vector<uint8_t> payload;
+};
+
+struct TurnBundle {
+    bool     has_host   = false;
+    bool     has_client = false;
+    uint32_t host_prev_hash   = 0;
+    uint32_t client_prev_hash = 0;
+    uint8_t  paused     = 0;
+    uint16_t speed_x100 = 100;
+    std::vector<std::vector<uint8_t>> host_events;
+    std::vector<std::vector<uint8_t>> client_events;
+};
+
+class Bridge {
+public:
+    bool     is_host = true;
+    int      slot = 0;
+    uint16_t port = DEFAULT_PORT;
+    std::string host_ip = "127.0.0.1";
+    std::string player_name = "Player";
+    uint32_t step_ms = DEFAULT_STEP_MS;
+    uint32_t input_delay = DEFAULT_INPUT_DELAY_TURNS;
+
+    std::atomic<bool> running{true};
+    std::atomic<bool> peer_connected{false};
+    std::atomic<bool> local_pipe_connected{false};
+    std::atomic<bool> local_in_tac{false};
+    std::atomic<bool> peer_in_tac{false};
+    std::atomic<uint32_t> rtt_ms{0};
+
+    std::mutex mtx;
+    std::string peer_name = "Peer";
+    SOCKET peer_sock = INVALID_SOCKET;
+    std::deque<NetMsg> peer_outbox;
+    std::deque<NetMsg> pipe_outbox;
+
+    // Lockstep state
+    bool     lockstep_running = false;
+    uint32_t next_send_turn   = 0;
+    uint32_t next_commit_turn = 0;
+    bool     desired_paused   = false;
+    uint16_t desired_speed    = 100;
+    uint32_t last_local_hash  = 0;
+    uint32_t last_local_hash_turn = 0xFFFFFFFFu;
+    std::vector<std::vector<uint8_t>> pending_local_events;
+    std::map<uint32_t, TurnBundle> turns;
+    std::map<uint32_t, uint32_t> local_hashes;
+    std::map<uint32_t, uint32_t> remote_hashes;
+
+    void queue_peer(MsgType t, const void* data, size_t len) {
+        NetMsg m{t, {}};
+        if (data && len) m.payload.assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + len);
+        std::lock_guard<std::mutex> lk(mtx);
+        peer_outbox.push_back(std::move(m));
+    }
+
+    void queue_pipe(MsgType t, const void* data, size_t len) {
+        NetMsg m{t, {}};
+        if (data && len) m.payload.assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + len);
+        std::lock_guard<std::mutex> lk(mtx);
+        pipe_outbox.push_back(std::move(m));
+    }
+
+    void push_status_to_mod() {
+        PeerStatusPayload st{};
+        st.role = is_host ? 0 : 1;
+        st.peer_connected = peer_connected.load() ? 1 : 0;
+        st.peer_in_tac = peer_in_tac.load() ? 1 : 0;
+        st.rtt_ms = rtt_ms.load();
+        st.step_ms = step_ms;
+        st.input_delay = input_delay;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            strncpy_s(st.peer_name, peer_name.c_str(), _TRUNCATE);
+        }
+        queue_pipe(MsgType::PeerStatus, &st, sizeof(st));
+    }
+
+    void reset_lockstep_session_locked() {
+        turns.clear();
+        local_hashes.clear();
+        remote_hashes.clear();
+        pending_local_events.clear();
+        next_send_turn = 0;
+        next_commit_turn = 0;
+        desired_paused = false;
+        desired_speed = 100;
+        last_local_hash = 0;
+        last_local_hash_turn = 0xFFFFFFFFu;
+        lockstep_running = (peer_connected.load() && local_in_tac.load() && peer_in_tac.load());
+        if (lockstep_running) {
+            printf("[CO-OP] Both peers in Tactical Battle -> LOCKSTEP STARTING (step=%ums, delay=%u turns)\n",
+                   step_ms, input_delay);
+            LOG_INFO("Lockstep session started (step=%ums, delay=%u)", step_ms, input_delay);
+            // Pre-seed initial empty turns 0..input_delay-1 so lockstep starts smoothly with zero initial stall
+            for (uint32_t t = 0; t < input_delay; ++t) {
+                TurnBundle& b = turns[t];
+                b.has_host = true;
+                b.has_client = true;
+                b.paused = 0;
+                b.speed_x100 = 100;
+            }
+            next_send_turn = input_delay;
+        }
+    }
+
+    static std::vector<uint8_t> encode_turn_packet(uint32_t turn_id, uint32_t phys_ms, float vdt,
+                                                   uint8_t paused, uint16_t speed_x100, uint32_t prev_hash,
+                                                   const std::vector<std::vector<uint8_t>>& evs) {
+        size_t total = sizeof(TurnHeader);
+        for (const auto& e : evs) total += 4 + e.size();
+        std::vector<uint8_t> buf(total);
+        TurnHeader hdr{};
+        hdr.turn_id = turn_id;
+        hdr.phys_ms = phys_ms;
+        hdr.visual_dt = vdt;
+        hdr.tick_flags = paused ? 7u : 3u;
+        hdr.paused = paused;
+        hdr.speed_x100 = speed_x100;
+        hdr.prev_turn_hash = prev_hash;
+        hdr.event_count = static_cast<uint32_t>(evs.size());
+        memcpy(buf.data(), &hdr, sizeof(hdr));
+        size_t pos = sizeof(hdr);
+        for (const auto& e : evs) {
+            uint32_t n = static_cast<uint32_t>(e.size());
+            memcpy(buf.data() + pos, &n, 4); pos += 4;
+            if (n) { memcpy(buf.data() + pos, e.data(), n); pos += n; }
+        }
+        return buf;
+    }
+
+    void check_hash_locked(uint32_t turn_id) {
+        auto it_l = local_hashes.find(turn_id);
+        auto it_r = remote_hashes.find(turn_id);
+        if (it_l == local_hashes.end() || it_r == remote_hashes.end()) return;
+        uint32_t lh = it_l->second;
+        uint32_t rh = it_r->second;
+        if (lh != 0 && rh != 0 && lh != rh) {
+            DesyncPayload dp{};
+            dp.turn_id = turn_id;
+            dp.host_hash = is_host ? lh : rh;
+            dp.client_hash = is_host ? rh : lh;
+            printf("[DESYNC!!] Turn %u: HOST=0x%08X CLIENT=0x%08X\n",
+                   dp.turn_id, dp.host_hash, dp.client_hash);
+            LOG_ERROR("DESYNC at turn %u: HOST=0x%08X CLIENT=0x%08X",
+                      dp.turn_id, dp.host_hash, dp.client_hash);
+            NetMsg m{MsgType::DesyncAlert, std::vector<uint8_t>(sizeof(dp))};
+            memcpy(m.payload.data(), &dp, sizeof(dp));
+            pipe_outbox.push_back(std::move(m));
+        } else if ((turn_id % 100) == 0 && lh != 0) {
+            printf("[SYNC OK] Turn %u DT1=0x%08X (RTT=%ums)\n", turn_id, lh, rtt_ms.load());
+        }
+        local_hashes.erase(it_l);
+        remote_hashes.erase(it_r);
+    }
+
+    void try_commit_turns_locked() {
+        while (lockstep_running) {
+            auto it = turns.find(next_commit_turn);
+            if (it == turns.end() || !it->second.has_host || !it->second.has_client) break;
+            TurnBundle b = std::move(it->second);
+            turns.erase(it);
+
+            std::vector<std::vector<uint8_t>> combined;
+            combined.reserve(b.host_events.size() + b.client_events.size());
+            for (auto& e : b.host_events) combined.push_back(std::move(e));
+            for (auto& e : b.client_events) combined.push_back(std::move(e));
+
+            float speed_mul = (b.speed_x100 > 0) ? (b.speed_x100 / 100.0f) : 1.0f;
+            uint32_t eff_ms = b.paused ? 0 : static_cast<uint32_t>(step_ms * speed_mul + 0.5f);
+            if (!b.paused && eff_ms == 0) eff_ms = 10;
+            float eff_vdt = eff_ms / 1000.0f;
+
+            auto pkt = encode_turn_packet(next_commit_turn, eff_ms, eff_vdt,
+                                          b.paused, b.speed_x100, 0, combined);
+            pipe_outbox.push_back({MsgType::TurnCommit, std::move(pkt)});
+            next_commit_turn++;
+        }
+    }
+
+    void lockstep_pacing_loop() {
+        auto last_ping = std::chrono::steady_clock::now();
+        while (running.load()) {
+            auto now = std::chrono::steady_clock::now();
+            if (peer_connected.load() &&
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - last_ping).count() >= 1000) {
+                last_ping = now;
+                uint64_t ts = std::chrono::duration_cast<std::chrono::microseconds>(
+                    now.time_since_epoch()).count();
+                queue_peer(MsgType::Ping, &ts, sizeof(ts));
+                push_status_to_mod();
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                if (lockstep_running) {
+                    // Don't get more than (input_delay + 4) turns ahead of commit
+                    if (next_send_turn <= next_commit_turn + input_delay + 2) {
+                        uint32_t t = next_send_turn++;
+                        auto evs = std::move(pending_local_events);
+                        pending_local_events.clear();
+
+                        uint32_t prev_h = last_local_hash;
+                        auto pkt = encode_turn_packet(t, step_ms, step_ms / 1000.0f,
+                                                      desired_paused ? 1 : 0, desired_speed, prev_h, evs);
+
+                        TurnBundle& b = turns[t];
+                        if (is_host) {
+                            b.has_host = true;
+                            b.paused = desired_paused ? 1 : 0;
+                            b.speed_x100 = desired_speed;
+                            b.host_prev_hash = prev_h;
+                            b.host_events = evs;
+                        } else {
+                            b.has_client = true;
+                            b.client_prev_hash = prev_h;
+                            b.client_events = evs;
+                        }
+                        peer_outbox.push_back({MsgType::TurnInput, std::move(pkt)});
+                        try_commit_turns_locked();
+                    }
+                }
+            }
+            Sleep(step_ms);
+        }
+    }
+
+    void handle_mod_msg(MsgType type, const uint8_t* data, size_t len) {
+        switch (type) {
+        case MsgType::ProcessAttached: {
+            if (len < sizeof(ProcessAttachedPayload)) break;
+            const auto* p = reinterpret_cast<const ProcessAttachedPayload*>(data);
+            local_in_tac.store(p->is_tacgame != 0);
+            printf("[MOD] Attached PID=%u mode=%s\n", p->pid, p->is_tacgame ? "TACGAME" : "OPGAME");
+            queue_peer(MsgType::ProcessAttached, data, len);
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                reset_lockstep_session_locked();
+            }
+            push_status_to_mod();
+            break;
+        }
+        case MsgType::LocalOrderCaptured:
+        case MsgType::PlacementBlob: {
+            std::lock_guard<std::mutex> lk(mtx);
+            pending_local_events.emplace_back(data, data + len);
+            printf("[MOD] Queued local %s (%zu bytes) for lockstep turn %u\n",
+                   type == MsgType::PlacementBlob ? "PHASE/PLACEMENT" : "ORDER",
+                   len, next_send_turn);
+            break;
+        }
+        case MsgType::LocalControlReq: {
+            if (len < sizeof(LocalControlPayload)) break;
+            const auto* c = reinterpret_cast<const LocalControlPayload*>(data);
+            if (is_host) {
+                std::lock_guard<std::mutex> lk(mtx);
+                if (c->kind == 1) desired_paused = !desired_paused;
+                else if (c->kind == 2 && c->speed_x100 > 0) desired_speed = c->speed_x100;
+                printf("[CTRL] Host applied control kind=%u paused=%d speed=%.2fx\n",
+                       c->kind, desired_paused ? 1 : 0, desired_speed / 100.0f);
+            } else {
+                queue_peer(MsgType::LocalControlReq, data, len);
+            }
+            break;
+        }
+        case MsgType::TurnDone: {
+            if (len < sizeof(TurnDonePayload)) break;
+            const auto* td = reinterpret_cast<const TurnDonePayload*>(data);
+            std::lock_guard<std::mutex> lk(mtx);
+            last_local_hash = td->dt1_hash;
+            last_local_hash_turn = td->turn_id;
+            local_hashes[td->turn_id] = td->dt1_hash;
+            check_hash_locked(td->turn_id);
+            break;
+        }
+        case MsgType::TacImageBegin:
+        case MsgType::TacImageChunk:
+        case MsgType::TacImageEnd:
+        case MsgType::BattleSeedSync: {
+            // Forward Host's battle handoff packets directly to remote peer
+            queue_peer(type, data, len);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    void handle_peer_msg(MsgType type, const uint8_t* data, size_t len) {
+        switch (type) {
+        case MsgType::Hello: {
+            if (len < sizeof(HelloPayload)) break;
+            const auto* h = reinterpret_cast<const HelloPayload*>(data);
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                peer_name = std::string(h->name, strnlen(h->name, sizeof(h->name)));
+            }
+            printf("[NET] Peer HELLO from '%s' (role=%s, ver=%u)\n",
+                   peer_name.c_str(), h->role == 0 ? "HOST" : "CLIENT", h->version);
+            push_status_to_mod();
+            break;
+        }
+        case MsgType::Ping: {
+            queue_peer(MsgType::Pong, data, len);
+            break;
+        }
+        case MsgType::Pong: {
+            if (len >= 8) {
+                uint64_t ts = 0;
+                memcpy(&ts, data, 8);
+                uint64_t now = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                if (now >= ts) rtt_ms.store(static_cast<uint32_t>((now - ts) / 1000));
+            }
+            break;
+        }
+        case MsgType::ProcessAttached: {
+            if (len < sizeof(ProcessAttachedPayload)) break;
+            const auto* p = reinterpret_cast<const ProcessAttachedPayload*>(data);
+            peer_in_tac.store(p->is_tacgame != 0);
+            printf("[NET] Peer switched to %s\n", p->is_tacgame ? "TACGAME" : "OPGAME");
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                reset_lockstep_session_locked();
+            }
+            push_status_to_mod();
+            break;
+        }
+        case MsgType::LocalControlReq: {
+            if (is_host && len >= sizeof(LocalControlPayload)) {
+                const auto* c = reinterpret_cast<const LocalControlPayload*>(data);
+                std::lock_guard<std::mutex> lk(mtx);
+                if (c->kind == 1) desired_paused = !desired_paused;
+                else if (c->kind == 2 && c->speed_x100 > 0) desired_speed = c->speed_x100;
+                printf("[CTRL] Client requested control kind=%u -> paused=%d speed=%.2fx\n",
+                       c->kind, desired_paused ? 1 : 0, desired_speed / 100.0f);
+            }
+            break;
+        }
+        case MsgType::TurnInput: {
+            if (len < sizeof(TurnHeader)) break;
+            const auto* hdr = reinterpret_cast<const TurnHeader*>(data);
+            std::vector<std::vector<uint8_t>> evs;
+            size_t pos = sizeof(TurnHeader);
+            for (uint32_t i = 0; i < hdr->event_count && pos + 4 <= len; ++i) {
+                uint32_t n = 0;
+                memcpy(&n, data + pos, 4); pos += 4;
+                if (pos + n > len) break;
+                evs.emplace_back(data + pos, data + pos + n);
+                pos += n;
+            }
+            std::lock_guard<std::mutex> lk(mtx);
+            TurnBundle& b = turns[hdr->turn_id];
+            if (is_host) {
+                b.has_client = true;
+                b.client_prev_hash = hdr->prev_turn_hash;
+                b.client_events = std::move(evs);
+            } else {
+                b.has_host = true;
+                b.paused = hdr->paused;
+                b.speed_x100 = hdr->speed_x100;
+                b.host_prev_hash = hdr->prev_turn_hash;
+                b.host_events = std::move(evs);
+            }
+            if (hdr->turn_id > 0 && hdr->prev_turn_hash != 0) {
+                uint32_t hash_turn = hdr->turn_id - 1;
+                remote_hashes[hash_turn] = hdr->prev_turn_hash;
+                check_hash_locked(hash_turn);
+            }
+            try_commit_turns_locked();
+            break;
+        }
+        case MsgType::TacImageBegin:
+        case MsgType::TacImageChunk:
+        case MsgType::TacImageEnd:
+        case MsgType::BattleSeedSync: {
+            queue_pipe(type, data, len);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    static bool sock_send_all(SOCKET s, const void* buf, size_t len) {
+        const char* p = static_cast<const char*>(buf);
+        size_t sent = 0;
+        while (sent < len) {
+            int n = send(s, p + sent, static_cast<int>(len - sent), 0);
+            if (n <= 0) return false;
+            sent += n;
+        }
+        return true;
+    }
+
+    static bool sock_recv_all(SOCKET s, void* buf, size_t len) {
+        char* p = static_cast<char*>(buf);
+        size_t got = 0;
+        while (got < len) {
+            int n = recv(s, p + got, static_cast<int>(len - got), 0);
+            if (n <= 0) return false;
+            got += n;
+        }
+        return true;
+    }
+
+    void run_peer_session(SOCKET s) {
+        BOOL nodelay = TRUE;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+
+        peer_connected.store(true);
+        printf("[NET] Peer TCP connected!\n");
+
+        HelloPayload hp{};
+        hp.version = PROTOCOL_VERSION;
+        hp.role = is_host ? 0 : 1;
+        hp.slot = static_cast<uint8_t>(slot);
+        strncpy_s(hp.name, player_name.c_str(), _TRUNCATE);
+        queue_peer(MsgType::Hello, &hp, sizeof(hp));
+
+        if (local_pipe_connected.load()) {
+            ProcessAttachedPayload ap{GetCurrentProcessId(), static_cast<uint8_t>(local_in_tac.load() ? 1 : 0), {}};
+            queue_peer(MsgType::ProcessAttached, &ap, sizeof(ap));
+        }
+        push_status_to_mod();
+
+        std::atomic<bool> session_alive{true};
+        std::thread writer([&]() {
+            while (running.load() && session_alive.load()) {
+                NetMsg out;
+                bool has = false;
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    if (!peer_outbox.empty()) {
+                        out = std::move(peer_outbox.front());
+                        peer_outbox.pop_front();
+                        has = true;
+                    }
+                }
+                if (!has) { Sleep(1); continue; }
+                PacketHeader hdr{MAGIC, static_cast<uint16_t>(out.type), 0, static_cast<uint32_t>(out.payload.size())};
+                if (!sock_send_all(s, &hdr, sizeof(hdr)) ||
+                    (!out.payload.empty() && !sock_send_all(s, out.payload.data(), out.payload.size()))) {
+                    session_alive.store(false);
+                    break;
+                }
+            }
+        });
+
+        while (running.load() && session_alive.load()) {
+            PacketHeader hdr{};
+            if (!sock_recv_all(s, &hdr, sizeof(hdr))) break;
+            if (hdr.magic != MAGIC || hdr.payload_size > 16 * 1024 * 1024) break;
+            std::vector<uint8_t> body(hdr.payload_size);
+            if (hdr.payload_size > 0 && !sock_recv_all(s, body.data(), body.size())) break;
+            handle_peer_msg(static_cast<MsgType>(hdr.type), body.data(), body.size());
+        }
+
+        session_alive.store(false);
+        shutdown(s, SD_BOTH);
+        closesocket(s);
+        if (writer.joinable()) writer.join();
+
+        peer_connected.store(false);
+        peer_in_tac.store(false);
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            lockstep_running = false;
+            peer_outbox.clear();
+        }
+        printf("[NET] Peer disconnected.\n");
+        push_status_to_mod();
+    }
+
+    void tcp_loop() {
+        while (running.load()) {
+            if (is_host) {
+                SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                BOOL reuse = TRUE;
+                setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_addr.s_addr = INADDR_ANY;
+                addr.sin_port = htons(port);
+                if (bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || listen(ls, 1) != 0) {
+                    printf("[NET] Failed to bind/listen on port %u (err=%d)\n", port, WSAGetLastError());
+                    closesocket(ls);
+                    Sleep(2000);
+                    continue;
+                }
+                printf("[HOST] Listening on TCP 0.0.0.0:%u (slot %d)...\n", port, slot);
+                SOCKET cs = accept(ls, nullptr, nullptr);
+                closesocket(ls);
+                if (cs != INVALID_SOCKET && running.load()) {
+                    run_peer_session(cs);
+                }
+            } else {
+                SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_port = htons(port);
+                inet_pton(AF_INET, host_ip.c_str(), &addr.sin_addr);
+                printf("[CLIENT] Connecting to %s:%u (slot %d)...\n", host_ip.c_str(), port, slot);
+                if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+                    run_peer_session(s);
+                } else {
+                    closesocket(s);
+                    Sleep(1500);
+                }
+            }
+        }
+    }
+
+    static bool pipe_write_all(HANDLE h, const void* buf, size_t len) {
+        const uint8_t* p = static_cast<const uint8_t*>(buf);
+        size_t sent = 0;
+        while (sent < len) {
+            DWORD w = 0;
+            if (!WriteFile(h, p + sent, static_cast<DWORD>(len - sent), &w, nullptr) || w == 0) return false;
+            sent += w;
+        }
+        return true;
+    }
+
+    static bool pipe_read_all(HANDLE h, void* buf, size_t len) {
+        uint8_t* p = static_cast<uint8_t*>(buf);
+        size_t got = 0;
+        while (got < len) {
+            DWORD r = 0;
+            if (!ReadFile(h, p + got, static_cast<DWORD>(len - got), &r, nullptr) || r == 0) return false;
+            got += r;
+        }
+        return true;
+    }
+
+    void pipe_loop() {
+        char pipe_name[128];
+        snprintf(pipe_name, sizeof(pipe_name), "\\\\.\\pipe\\gtmf_coop_%d", slot);
+        printf("[IPC] Serving local game pipe %s\n", pipe_name);
+
+        while (running.load()) {
+            HANDLE h = CreateNamedPipeA(
+                pipe_name, PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1, 1024 * 1024, 1024 * 1024, 0, nullptr);
+            if (h == INVALID_HANDLE_VALUE) { Sleep(500); continue; }
+
+            BOOL ok = ConnectNamedPipe(h, nullptr) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
+            if (!ok) { CloseHandle(h); continue; }
+
+            local_pipe_connected.store(true);
+            push_status_to_mod();
+
+            bool alive = true;
+            while (running.load() && alive) {
+                for (;;) {
+                    NetMsg out;
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        if (pipe_outbox.empty()) break;
+                        out = std::move(pipe_outbox.front());
+                        pipe_outbox.pop_front();
+                    }
+                    PacketHeader hdr{MAGIC, static_cast<uint16_t>(out.type), 0, static_cast<uint32_t>(out.payload.size())};
+                    if (!pipe_write_all(h, &hdr, sizeof(hdr)) ||
+                        (!out.payload.empty() && !pipe_write_all(h, out.payload.data(), out.payload.size()))) {
+                        alive = false;
+                        break;
+                    }
+                }
+                if (!alive) break;
+
+                DWORD avail = 0;
+                if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr)) { alive = false; break; }
+                if (avail >= sizeof(PacketHeader)) {
+                    PacketHeader hdr{};
+                    if (!pipe_read_all(h, &hdr, sizeof(hdr))) { alive = false; break; }
+                    if (hdr.magic != MAGIC || hdr.payload_size > 16 * 1024 * 1024) { alive = false; break; }
+                    std::vector<uint8_t> body(hdr.payload_size);
+                    if (hdr.payload_size > 0 && !pipe_read_all(h, body.data(), body.size())) { alive = false; break; }
+                    handle_mod_msg(static_cast<MsgType>(hdr.type), body.data(), body.size());
+                } else {
+                    Sleep(1);
+                }
+            }
+
+            local_pipe_connected.store(false);
+            DisconnectNamedPipe(h);
+            CloseHandle(h);
+            printf("[IPC] Game process detached (normal during opgame <-> tacgame switch).\n");
+        }
+    }
+};
+
+} // namespace
+
+int main(int argc, char** argv) {
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+
+    Bridge b;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--host") b.is_host = true;
+        else if (a == "--join" && i + 1 < argc) { b.is_host = false; b.host_ip = argv[++i]; }
+        else if (a == "--port" && i + 1 < argc) b.port = static_cast<uint16_t>(atoi(argv[++i]));
+        else if (a == "--slot" && i + 1 < argc) b.slot = atoi(argv[++i]);
+        else if (a == "--name" && i + 1 < argc) b.player_name = argv[++i];
+        else if (a == "--step" && i + 1 < argc) b.step_ms = static_cast<uint32_t>(atoi(argv[++i]));
+        else if (a == "--delay" && i + 1 < argc) b.input_delay = static_cast<uint32_t>(atoi(argv[++i]));
+    }
+    if (b.player_name == "Player") b.player_name = b.is_host ? "Host" : "Client";
+
+    gtmf::log::init("bridge", b.slot);
+    printf("=============================================================\n");
+    printf("  GTMF Co-op Bridge (%s) | Slot %d | Port %u | Step %ums | Delay %u\n",
+           b.is_host ? "HOST" : ("CLIENT -> " + b.host_ip).c_str(),
+           b.slot, b.port, b.step_ms, b.input_delay);
+    printf("  Commands: status | pause | speed <50|100|200> | quit\n");
+    printf("=============================================================\n");
+
+    std::thread t_tcp(&Bridge::tcp_loop, &b);
+    std::thread t_pipe(&Bridge::pipe_loop, &b);
+    std::thread t_pace(&Bridge::lockstep_pacing_loop, &b);
+
+    std::string line;
+    while (b.running.load() && std::getline(std::cin, line)) {
+        if (line == "quit" || line == "exit") {
+            b.running.store(false);
+            break;
+        } else if (line == "status") {
+            std::lock_guard<std::mutex> lk(b.mtx);
+            printf("[STATUS] pipe=%d peer=%d local_tac=%d peer_tac=%d lockstep=%d turn=%u rtt=%ums paused=%d spd=%.1fx\n",
+                   b.local_pipe_connected.load(), b.peer_connected.load(),
+                   b.local_in_tac.load(), b.peer_in_tac.load(),
+                   b.lockstep_running ? 1 : 0, b.next_commit_turn, b.rtt_ms.load(),
+                   b.desired_paused ? 1 : 0, b.desired_speed / 100.0f);
+        } else if (line == "pause") {
+            LocalControlPayload c{1, 0, 0};
+            b.handle_mod_msg(MsgType::LocalControlReq, reinterpret_cast<uint8_t*>(&c), sizeof(c));
+        } else if (line.rfind("speed ", 0) == 0) {
+            uint16_t sp = static_cast<uint16_t>(atoi(line.c_str() + 6));
+            LocalControlPayload c{2, 0, sp};
+            b.handle_mod_msg(MsgType::LocalControlReq, reinterpret_cast<uint8_t*>(&c), sizeof(c));
+        }
+    }
+
+    b.running.store(false);
+    t_tcp.detach();
+    t_pipe.detach();
+    t_pace.detach();
+    gtmf::log::shutdown();
+    WSACleanup();
+    return 0;
+}
