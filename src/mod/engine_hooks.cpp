@@ -98,6 +98,55 @@ using CreateProcessA_t = BOOL(WINAPI*)(LPCSTR, LPSTR, LPSECURITY_ATTRIBUTES, LPS
 CreateProcessA_t g_orig_CreateProcessA = nullptr;
 std::string g_last_tac_cmdline;
 
+// IAT hook for base_main!GetForegroundWindow (keeps sim ticking when unfocused/alt-tabbed in Co-op!)
+using GetForegroundWindow_t = HWND(WINAPI*)();
+GetForegroundWindow_t g_orig_GetForegroundWindow = nullptr;
+std::atomic<HWND> g_game_hwnd{nullptr};
+
+HWND WINAPI Detour_MainGetForegroundWindow() {
+    HWND h = g_game_hwnd.load();
+    auto snap = coop::LockstepManager::instance().get_hud_snapshot();
+    if (h && snap.bridge_connected) {
+        return h;
+    }
+    return g_orig_GetForegroundWindow ? g_orig_GetForegroundWindow() : GetForegroundWindow();
+}
+
+bool hook_iat_entry(HMODULE mod, const char* target_dll, const char* target_fn, void* detour, void** orig_out) {
+    if (!mod) return false;
+    auto* base = reinterpret_cast<uint8_t*>(mod);
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    auto& imp_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!imp_dir.VirtualAddress) return false;
+
+    auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + imp_dir.VirtualAddress);
+    for (; desc->Name; ++desc) {
+        const char* dll_name = reinterpret_cast<const char*>(base + desc->Name);
+        if (_stricmp(dll_name, target_dll) != 0) continue;
+
+        auto* orig_thunk = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
+        auto* first_thunk = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + desc->FirstThunk);
+        for (; orig_thunk->u1.AddressOfData; ++orig_thunk, ++first_thunk) {
+            if (IMAGE_SNAP_BY_ORDINAL64(orig_thunk->u1.Ordinal)) continue;
+            auto* ibn = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + orig_thunk->u1.AddressOfData);
+            if (strcmp(reinterpret_cast<const char*>(ibn->Name), target_fn) == 0) {
+                DWORD old_prot = 0;
+                if (VirtualProtect(&first_thunk->u1.Function, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+                    if (orig_out) *orig_out = reinterpret_cast<void*>(first_thunk->u1.Function);
+                    first_thunk->u1.Function = reinterpret_cast<ULONGLONG>(detour);
+                    DWORD dummy = 0;
+                    VirtualProtect(&first_thunk->u1.Function, sizeof(void*), old_prot, &dummy);
+                    LOG_INFO("Hooked IAT %s!%s", target_dll, target_fn);
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 // =========================================================================
 // Vtable Hook Detours
 // =========================================================================
@@ -550,6 +599,11 @@ bool install_all_hooks(bool& out_is_tacgame) {
             reinterpret_cast<void*>(&Detour_SetBattleSeed), 15);
         hook_iat_createprocess(h_shell);
     }
+    if (h_main) {
+        hook_iat_entry(h_main, "USER32.dll", "GetForegroundWindow",
+                       reinterpret_cast<void*>(&Detour_MainGetForegroundWindow),
+                       reinterpret_cast<void**>(&g_orig_GetForegroundWindow));
+    }
     if (h_main && out_is_tacgame) {
         ok &= hook::install_inline(
             g_hk_ctrltimer_tick,
@@ -591,6 +645,10 @@ void remove_all_hooks() {
     hook::remove_inline(g_hk_issue_order);
     hook::remove_inline(g_hk_ctrltimer_tick);
     hook::remove_inline(g_hk_set_seed);
+}
+
+void set_game_hwnd(void* hwnd) {
+    g_game_hwnd.store(static_cast<HWND>(hwnd));
 }
 
 void poll_background_actions() {

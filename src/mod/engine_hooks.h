@@ -40,5 +40,6 @@ namespace rva {
 bool install_all_hooks(bool& out_is_tacgame);
 void remove_all_hooks();
 void poll_background_actions();
+void set_game_hwnd(void* hwnd);
 
 } // namespace gtmf::engine

@@ -1,5 +1,6 @@
 #include "overlay.h"
 #include "lockstep.h"
+#include "engine_hooks.h"
 #include "../common/hook.h"
 #include "../common/log.h"
 
@@ -100,6 +101,45 @@ bool                    g_f9_prev = false;
 bool                    g_f10_prev = false;
 bool                    g_f11_prev = false;
 uint16_t                g_speed_idx = 1; // 0=50, 1=100, 2=200
+
+HWND                    g_subclassed_hwnd = nullptr;
+WNDPROC                 g_orig_wndproc = nullptr;
+bool                    g_winpos_applied = false;
+
+LRESULT CALLBACK Detour_GameWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    // Keep simulation & rendering alive when unfocused/alt-tabbed in Co-op!
+    auto snap = coop::LockstepManager::instance().get_hud_snapshot();
+    if (snap.bridge_connected) {
+        if (msg == WM_ACTIVATEAPP && wp == FALSE) return 0;
+        if (msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE) return 0;
+    }
+    return CallWindowProcA(g_orig_wndproc, hwnd, msg, wp, lp);
+}
+
+void ensure_window_hooks(HWND hwnd) {
+    if (!hwnd) return;
+    engine::set_game_hwnd(hwnd);
+    if (g_subclassed_hwnd != hwnd) {
+        g_orig_wndproc = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&Detour_GameWndProc)));
+        g_subclassed_hwnd = hwnd;
+        LOG_INFO("Subclassed game HWND=%p to prevent unfocused pause in Co-op", hwnd);
+    }
+    if (!g_winpos_applied) {
+        g_winpos_applied = true;
+        char buf[64] = {};
+        if (GetEnvironmentVariableA("GTMF_COOP_WINPOS", buf, sizeof(buf)) > 0) {
+            int x = 0, y = 0, w = 1280, h = 720;
+            if (sscanf(buf, "%d,%d,%d,%d", &x, &y, &w, &h) == 4 && w >= 640 && h >= 480) {
+                LONG style = GetWindowLongA(hwnd, GWL_STYLE);
+                style = (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP | WS_VISIBLE | WS_BORDER;
+                SetWindowLongA(hwnd, GWL_STYLE, style);
+                SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+                LOG_INFO("Applied GTMF_COOP_WINPOS=%d,%d,%d,%d to HWND=%p", x, y, w, h, hwnd);
+            }
+        }
+    }
+}
 
 void release_rtv() {
     if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
@@ -236,12 +276,13 @@ void poll_hotkeys() {
 }
 
 void render_hud(IDXGISwapChain* sc) {
+    DXGI_SWAP_CHAIN_DESC desc{};
+    sc->GetDesc(&desc);
+    ensure_window_hooks(desc.OutputWindow);
     poll_hotkeys();
     if (!g_visible.load()) return;
     if (!ensure_d3d_resources(sc)) return;
 
-    DXGI_SWAP_CHAIN_DESC desc{};
-    sc->GetDesc(&desc);
     float sw = static_cast<float>(desc.BufferDesc.Width  ? desc.BufferDesc.Width  : 1280);
     float sh = static_cast<float>(desc.BufferDesc.Height ? desc.BufferDesc.Height : 720);
 
