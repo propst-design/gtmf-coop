@@ -159,6 +159,8 @@ void LockstepManager::on_host_launching_tacgame(const std::string& tac_image_pat
         m_ipc.send(proto::MsgType::TacImageChunk, pkt.data(), pkt.size());
     }
     m_ipc.send(proto::MsgType::TacImageEnd, nullptr, 0);
+    m_ipc.flush_outbox(3000);
+    Sleep(50);
 }
 
 bool LockstepManager::consume_pending_client_tac_launch() {
@@ -304,32 +306,11 @@ void LockstepManager::on_ipc_message(proto::MsgType type, const uint8_t* data, s
         break;
     }
     case proto::MsgType::TacImageEnd: {
-        std::vector<uint8_t> final_buf;
-        uint32_t exp_crc = 0;
-        {
-            std::lock_guard<std::mutex> lk(m_mtx);
-            final_buf = std::move(m_tac_recv_buf);
-            exp_crc = m_tac_expected_crc;
-        }
-        uint32_t got_crc = proto::crc32_compute(final_buf.data(), final_buf.size());
-        if (got_crc != exp_crc) {
-            LOG_ERROR("Client tacgame_image CRC mismatch: got=0x%08X exp=0x%08X", got_crc, exp_crc);
-            break;
-        }
-        // Backup existing file once (never clobber user's SP state permanently)
-        const char* path = "data\\common\\shared\\config\\tacgame_image.cfgpack";
-        const char* bak  = "data\\common\\shared\\config\\tacgame_image.cfgpack.sp_backup";
-        if (GetFileAttributesA(bak) == INVALID_FILE_ATTRIBUTES) {
-            CopyFileA(path, bak, FALSE);
-        }
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        if (out) {
-            out.write(reinterpret_cast<const char*>(final_buf.data()), final_buf.size());
-            out.close();
-            LOG_INFO("Client wrote synced tacgame_image.cfgpack (%zu bytes, CRC OK)", final_buf.size());
+        // Bridge already wrote & verified tacgame_image.cfgpack (and will launch tacgame once opgame releases pipe).
+        // If we are running in opgame on the Client, signal graceful exit so tacgame can attach immediately!
+        if (!m_is_tacgame && !m_is_host.load()) {
+            LOG_INFO("Client opgame received TacImageEnd -> signaling handoff to tacgame");
             m_pending_client_launch.store(true);
-        } else {
-            LOG_ERROR("Client failed writing %s", path);
         }
         break;
     }

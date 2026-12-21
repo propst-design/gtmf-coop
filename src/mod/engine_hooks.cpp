@@ -1159,17 +1159,21 @@ BOOL WINAPI Detour_ShellCreateProcessA(
     LPCSTR lpCurrentDirectory, LPSTARTUPINFOA lpStartupInfo, LPPROCESS_INFORMATION lpProcessInformation)
 {
     std::string cmd = lpCommandLine ? lpCommandLine : "";
+    std::string cmd_lower = cmd;
+    for (char& ch : cmd_lower) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
     LOG_INFO("base_shell CreateProcessA: app=%s cmd=%s",
              lpApplicationName ? lpApplicationName : "(null)", cmd.c_str());
     g_last_tac_cmdline = cmd;
 
-    // If opgame is spawning tacgame on Host, stream tacgame_image.cfgpack to Client BEFORE launching!
-    if (cmd.find("tacgame") != std::string::npos ||
-        GetFileAttributesA("data\\common\\shared\\config\\tacgame_image.cfgpack") != INVALID_FILE_ATTRIBUTES) {
-        if (coop::LockstepManager::instance().is_host()) {
+    // ONLY when Host opgame is spawning tacgame (never when tacgame returns to opgame!),
+    // stream tacgame_image.cfgpack to Client BEFORE launching!
+    if (cmd_lower.find("tacgame") != std::string::npos) {
+        auto snap = coop::LockstepManager::instance().get_hud_snapshot();
+        if (snap.bridge_connected && snap.peer_connected && snap.is_host) {
             coop::LockstepManager::instance().on_host_launching_tacgame(
                 "data\\common\\shared\\config\\tacgame_image.cfgpack", 0);
-            Sleep(150); // Give pipe a brief moment to flush before opgame exits
         }
     }
 
@@ -1377,19 +1381,17 @@ void set_game_hwnd(void* hwnd) {
 }
 
 void poll_background_actions() {
-    // Handle Client auto-launch into tacgame when synced tacgame_image.cfgpack arrives in opgame!
+    // When Client bridge completes tacgame_image.cfgpack handoff while Client is in opgame,
+    // cleanly release the IPC pipe and exit opgame so the auto-launched tacgame attaches cleanly!
     if (coop::LockstepManager::instance().consume_pending_client_tac_launch()) {
-        LOG_INFO("Client auto-launching tactical battle from synced tacgame_image.cfgpack!");
-        STARTUPINFOA si{};
-        si.cb = sizeof(si);
-        PROCESS_INFORMATION pi{};
-        char cmd[] = "\"starter_x64.exe\" root\\programs\\tacgame.progpack";
-        if (CreateProcessA(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-        } else {
-            LOG_ERROR("Client failed to launch tacgame (%lu)", GetLastError());
+        LOG_INFO("Client opgame releasing bridge pipe & closing for incoming tacgame handoff!");
+        coop::LockstepManager::instance().shutdown();
+        HWND h = g_game_hwnd.load();
+        if (h && IsWindow(h)) {
+            PostMessageA(h, WM_CLOSE, 0, 0);
         }
+        Sleep(300);
+        ExitProcess(0);
     }
 }
 

@@ -24,6 +24,7 @@ public:
 
     bool is_connected() const { return m_connected.load(); }
     void send(proto::MsgType type, const void* data, size_t len);
+    void flush_outbox(uint32_t timeout_ms);
 
 private:
     void io_loop();

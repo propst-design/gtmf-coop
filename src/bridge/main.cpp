@@ -18,6 +18,7 @@
 #include <atomic>
 #include <chrono>
 #include <iostream>
+#include <fstream>
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -51,6 +52,14 @@ public:
     uint32_t step_ms = DEFAULT_STEP_MS;
     uint32_t input_delay = DEFAULT_INPUT_DELAY_TURNS;
     uint32_t auto_start_turn = 0; // optional automated test trigger (0 = disabled)
+    bool     auto_launch_tac = true; // Client auto-launches tacgame when Host starts a battle
+    std::string client_winpos;       // Optional GTMF_COOP_WINPOS for auto-launched tacgame
+
+    // Client-side tacgame_image.cfgpack receive buffer (handled in Bridge so Client works even without opgame open!)
+    std::vector<uint8_t> tac_recv_buf;
+    uint32_t tac_expected_size = 0;
+    uint32_t tac_expected_crc  = 0;
+    uint32_t synced_battle_seed = 0;
 
     std::atomic<bool> running{true};
     std::atomic<bool> peer_connected{false};
@@ -101,6 +110,117 @@ public:
         return static_cast<uint8_t>((host_deploy_ready ? 1u : 0u) |
                                     (client_deploy_ready ? 2u : 0u) |
                                     (battle_started ? 4u : 0u));
+    }
+
+    void launch_client_tacgame_async() {
+        int my_slot = slot;
+        std::string wp = client_winpos;
+        std::thread([this, my_slot, wp]() {
+            // If Client opgame is currently holding the pipe, wait briefly for it to exit cleanly
+            if (local_pipe_connected.load() && !local_in_tac.load()) {
+                for (int i = 0; i < 40 && local_pipe_connected.load(); ++i) {
+                    Sleep(50);
+                }
+            }
+            if (local_in_tac.load()) {
+                printf("[HANDOFF] Client is already in tacgame; skipping auto-launch.\n");
+                return;
+            }
+            SetEnvironmentVariableA("SteamAppId", "312980");
+            char slot_str[16];
+            snprintf(slot_str, sizeof(slot_str), "%d", my_slot);
+            SetEnvironmentVariableA("GTMF_COOP_SLOT", slot_str);
+            if (!wp.empty()) {
+                SetEnvironmentVariableA("GTMF_COOP_WINPOS", wp.c_str());
+            }
+            STARTUPINFOA si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            char cmd[] = "\"starter_x64.exe\" root\\programs\\tacgame.progpack";
+            printf("[HANDOFF] Launching Client tactical battle: %s (slot=%d)\n", cmd, my_slot);
+            LOG_INFO("Client bridge auto-launching tacgame (slot=%d)", my_slot);
+            if (CreateProcessA(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            } else {
+                printf("[HANDOFF] ERROR: CreateProcessA failed (%lu)!\n", GetLastError());
+                LOG_ERROR("Client bridge failed to launch tacgame (%lu)", GetLastError());
+            }
+        }).detach();
+    }
+
+    void handle_client_tac_image_end() {
+        std::vector<uint8_t> final_buf;
+        uint32_t exp_crc = 0;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            final_buf = std::move(tac_recv_buf);
+            exp_crc = tac_expected_crc;
+        }
+        uint32_t got_crc = crc32_compute(final_buf.data(), final_buf.size());
+        if (final_buf.empty() || got_crc != exp_crc) {
+            printf("[HANDOFF] ERROR: tacgame_image CRC mismatch (got=0x%08X exp=0x%08X, %zu bytes)\n",
+                   got_crc, exp_crc, final_buf.size());
+            LOG_ERROR("tacgame_image CRC mismatch got=0x%08X exp=0x%08X", got_crc, exp_crc);
+            return;
+        }
+
+        const char* path = "data\\common\\shared\\config\\tacgame_image.cfgpack";
+        const char* tmp  = "data\\common\\shared\\config\\tacgame_image.cfgpack.coop_tmp";
+        const char* bak  = "data\\common\\shared\\config\\tacgame_image.cfgpack.sp_backup";
+
+        // 1-PC shared-folder safety: if existing file already matches Host's exact bytes/CRC, skip overwriting!
+        bool already_identical = false;
+        {
+            std::ifstream existing(path, std::ios::binary | std::ios::ate);
+            if (existing) {
+                auto esz = static_cast<size_t>(existing.tellg());
+                if (esz == final_buf.size()) {
+                    existing.seekg(0);
+                    std::vector<uint8_t> ebuf(esz);
+                    existing.read(reinterpret_cast<char*>(ebuf.data()), esz);
+                    if (crc32_compute(ebuf.data(), ebuf.size()) == exp_crc) {
+                        already_identical = true;
+                    }
+                }
+            }
+        }
+
+        if (already_identical) {
+            printf("[HANDOFF] tacgame_image.cfgpack already matches Host CRC 0x%08X (%zu bytes, shared dir) -> ready!\n",
+                   exp_crc, final_buf.size());
+            LOG_INFO("Client tacgame_image already matches CRC 0x%08X (1-PC safe skip)", exp_crc);
+        } else {
+            if (GetFileAttributesA(bak) == INVALID_FILE_ATTRIBUTES &&
+                GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
+                CopyFileA(path, bak, FALSE);
+            }
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            if (!out) {
+                printf("[HANDOFF] ERROR: Failed to write %s\n", tmp);
+                LOG_ERROR("Failed to write %s", tmp);
+                return;
+            }
+            out.write(reinterpret_cast<const char*>(final_buf.data()), final_buf.size());
+            out.close();
+            if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+                printf("[HANDOFF] ERROR: MoveFileExA to %s failed (%lu)\n", path, GetLastError());
+                LOG_ERROR("MoveFileExA failed (%lu)", GetLastError());
+                return;
+            }
+            printf("[HANDOFF] Wrote synced tacgame_image.cfgpack (%zu bytes, CRC 0x%08X OK)\n",
+                   final_buf.size(), exp_crc);
+            LOG_INFO("Client bridge wrote synced tacgame_image.cfgpack (%zu bytes, CRC=0x%08X)",
+                     final_buf.size(), exp_crc);
+        }
+
+        // Notify Client opgame (if open) to close cleanly, then auto-launch tacgame!
+        if (local_pipe_connected.load() && !local_in_tac.load()) {
+            queue_pipe(MsgType::TacImageEnd, nullptr, 0);
+        }
+        if (auto_launch_tac) {
+            launch_client_tacgame_async();
+        }
     }
 
     void push_status_to_mod() {
@@ -304,6 +424,11 @@ public:
             {
                 std::lock_guard<std::mutex> lk(mtx);
                 reset_lockstep_session_locked();
+                if (!is_host && p->is_tacgame && synced_battle_seed != 0) {
+                    NetMsg sm{MsgType::BattleSeedSync, std::vector<uint8_t>(4)};
+                    memcpy(sm.payload.data(), &synced_battle_seed, 4);
+                    pipe_outbox.push_back(std::move(sm));
+                }
             }
             push_status_to_mod();
             break;
@@ -500,10 +625,42 @@ public:
             try_commit_turns_locked();
             break;
         }
-        case MsgType::TacImageBegin:
-        case MsgType::TacImageChunk:
-        case MsgType::TacImageEnd:
+        case MsgType::TacImageBegin: {
+            if (len < sizeof(TacImageBeginPayload)) break;
+            const auto* beg = reinterpret_cast<const TacImageBeginPayload*>(data);
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                tac_expected_size = beg->total_size;
+                tac_expected_crc  = beg->crc32;
+                tac_recv_buf.assign(beg->total_size, 0);
+                if (beg->battle_seed) synced_battle_seed = beg->battle_seed;
+            }
+            printf("[HANDOFF] Receiving Host battle package (%u bytes, CRC 0x%08X)...\n",
+                   beg->total_size, beg->crc32);
+            break;
+        }
+        case MsgType::TacImageChunk: {
+            if (len < 4) break;
+            uint32_t off = 0;
+            memcpy(&off, data, 4);
+            size_t chunk_len = len - 4;
+            std::lock_guard<std::mutex> lk(mtx);
+            if (off + chunk_len <= tac_recv_buf.size()) {
+                memcpy(tac_recv_buf.data() + off, data + 4, chunk_len);
+            }
+            break;
+        }
+        case MsgType::TacImageEnd: {
+            if (!is_host) {
+                handle_client_tac_image_end();
+            }
+            break;
+        }
         case MsgType::BattleSeedSync: {
+            if (len >= 4) {
+                std::lock_guard<std::mutex> lk(mtx);
+                memcpy(&synced_battle_seed, data, 4);
+            }
             queue_pipe(type, data, len);
             break;
         }
@@ -744,6 +901,8 @@ int main(int argc, char** argv) {
         else if (a == "--step" && i + 1 < argc) b.step_ms = static_cast<uint32_t>(atoi(argv[++i]));
         else if (a == "--delay" && i + 1 < argc) b.input_delay = static_cast<uint32_t>(atoi(argv[++i]));
         else if (a == "--auto-start-turn" && i + 1 < argc) b.auto_start_turn = static_cast<uint32_t>(atoi(argv[++i]));
+        else if (a == "--winpos" && i + 1 < argc) b.client_winpos = argv[++i];
+        else if (a == "--no-auto-launch") b.auto_launch_tac = false;
     }
     if (b.player_name == "Player") b.player_name = b.is_host ? "Host" : "Client";
 
@@ -776,6 +935,31 @@ int main(int argc, char** argv) {
                    b.local_in_tac.load(), b.peer_in_tac.load(),
                    b.lockstep_running ? 1 : 0, b.next_commit_turn, b.rtt_ms.load(),
                    b.desired_paused ? 1 : 0, b.desired_speed / 100.0f);
+        } else if (line == "launch" && b.is_host) {
+            // Host convenience command: stream current tacgame_image.cfgpack to Client and launch both!
+            std::ifstream f("data\\common\\shared\\config\\tacgame_image.cfgpack", std::ios::binary | std::ios::ate);
+            if (!f) {
+                printf("[HOST] Could not open data\\common\\shared\\config\\tacgame_image.cfgpack\n");
+            } else {
+                auto sz = static_cast<size_t>(f.tellg());
+                f.seekg(0);
+                std::vector<uint8_t> buf(sz);
+                f.read(reinterpret_cast<char*>(buf.data()), sz);
+                TacImageBeginPayload beg{static_cast<uint32_t>(sz), crc32_compute(buf.data(), buf.size()), 0};
+                printf("[HOST] Streaming tacgame_image.cfgpack (%zu bytes, CRC 0x%08X) to Client...\n", sz, beg.crc32);
+                b.queue_peer(MsgType::TacImageBegin, &beg, sizeof(beg));
+                constexpr size_t CHUNK = 32768;
+                for (size_t off = 0; off < sz; off += CHUNK) {
+                    size_t n = (sz - off < CHUNK) ? (sz - off) : CHUNK;
+                    std::vector<uint8_t> pkt(4 + n);
+                    uint32_t off32 = static_cast<uint32_t>(off);
+                    memcpy(pkt.data(), &off32, 4);
+                    memcpy(pkt.data() + 4, buf.data() + off, n);
+                    b.queue_peer(MsgType::TacImageChunk, pkt.data(), pkt.size());
+                }
+                b.queue_peer(MsgType::TacImageEnd, nullptr, 0);
+                b.launch_client_tacgame_async();
+            }
         } else if (line == "start" && b.is_host) {
             printf("[HOST] Triggering synchronized End Placement + Start Battle...\n");
             {

@@ -33,6 +33,17 @@ void IpcClient::send(proto::MsgType type, const void* data, size_t len) {
     m_outbox.push_back(std::move(msg));
 }
 
+void IpcClient::flush_outbox(uint32_t timeout_ms) {
+    uint64_t start = GetTickCount64();
+    while (m_connected.load() && (GetTickCount64() - start) < timeout_ms) {
+        {
+            std::lock_guard<std::mutex> lock(m_send_mtx);
+            if (m_outbox.empty()) break;
+        }
+        Sleep(5);
+    }
+}
+
 bool IpcClient::write_all(void* h, const void* buf, size_t len) {
     const auto* p = static_cast<const uint8_t*>(buf);
     size_t sent = 0;
