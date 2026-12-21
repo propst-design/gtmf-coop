@@ -625,6 +625,7 @@ public:
 } // namespace
 
 int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);
 
@@ -654,7 +655,12 @@ int main(int argc, char** argv) {
     std::thread t_pace(&Bridge::lockstep_pacing_loop, &b);
 
     std::string line;
-    while (b.running.load() && std::getline(std::cin, line)) {
+    while (b.running.load()) {
+        if (!std::getline(std::cin, line)) {
+            // Non-interactive / redirected stdin: stay alive until terminated
+            Sleep(250);
+            continue;
+        }
         if (line == "quit" || line == "exit") {
             b.running.store(false);
             break;

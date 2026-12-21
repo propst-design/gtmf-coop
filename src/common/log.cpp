@@ -1,6 +1,7 @@
 #include "log.h"
 #include <windows.h>
 #include <cstdio>
+#include <share.h>
 #include <mutex>
 #include <string>
 
@@ -26,9 +27,9 @@ void init(const char* prefix, int slot) {
     char filename[MAX_PATH] = {};
     snprintf(filename, sizeof(filename), "%s\\%s_slot%d_pid%lu.log",
              log_dir.c_str(), prefix, slot, GetCurrentProcessId());
-    fopen_s(&g_log_file, filename, "w");
+    g_log_file = _fsopen(filename, "w", _SH_DENYNO);
     if (g_log_file) {
-        setvbuf(g_log_file, nullptr, _IOLBF, 0);
+        setvbuf(g_log_file, nullptr, _IONBF, 0);
     }
 }
 
