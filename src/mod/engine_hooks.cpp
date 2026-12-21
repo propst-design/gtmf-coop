@@ -636,20 +636,28 @@ void ensure_tactics_vt_hooked(void* intereff) {
 // =========================================================================
 
 void __fastcall Detour_ThreadPoolInit(void* pool, uint32_t num_threads) {
-    LOG_INFO("ThreadPoolInit intercepted: requested=%u -> forcing 1 thread for Co-op determinism", num_threads);
     auto orig = reinterpret_cast<ThreadPoolInit_t>(g_hk_threadpool_init.trampoline);
-    orig(pool, 1);
+    if (coop::LockstepManager::instance().get_hud_snapshot().bridge_connected) {
+        LOG_INFO("ThreadPoolInit intercepted: requested=%u -> forcing 1 thread for Co-op determinism", num_threads);
+        orig(pool, 1);
+    } else {
+        LOG_INFO("ThreadPoolInit (offline SP): keeping native %u threads untouched", num_threads);
+        orig(pool, num_threads);
+    }
 }
 
 void arm_outer_lockstep_if_ready();
 
 void __fastcall Detour_SetBattleSeed(void* objman, uint32_t seed) {
     ensure_objman_hooked(objman);
-    // Also clamp live thread pool active count at objman+0x1798 if pool was already initialized
-    uint32_t* pool_cnt = reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(objman) + 0x1798);
-    if (*pool_cnt > 1) {
-        LOG_INFO("Clamping i_objman ThreadPool active count %u -> 1 for determinism", *pool_cnt);
-        *pool_cnt = 1;
+    auto snap = coop::LockstepManager::instance().get_hud_snapshot();
+    // Only clamp live thread pool active count at objman+0x1798 when running Co-op (keep full threads in SP!)
+    if (snap.bridge_connected) {
+        uint32_t* pool_cnt = reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(objman) + 0x1798);
+        if (*pool_cnt > 1) {
+            LOG_INFO("Clamping i_objman ThreadPool active count %u -> 1 for Co-op determinism", *pool_cnt);
+            *pool_cnt = 1;
+        }
     }
     uint32_t synced = 0;
     if (!coop::LockstepManager::instance().is_host() &&
@@ -1267,7 +1275,9 @@ bool install_all_hooks(bool& out_is_tacgame) {
         }
     }
     if (h_physic && out_is_tacgame) {
-        apply_physic_ptrhash_patches(reinterpret_cast<uintptr_t>(h_physic));
+        if (coop::LockstepManager::instance().get_hud_snapshot().bridge_connected) {
+            apply_physic_ptrhash_patches(reinterpret_cast<uintptr_t>(h_physic));
+        }
         hook_iat_entry(h_physic, "KERNEL32.dll", "GetTickCount",
                        reinterpret_cast<void*>(&Detour_AdvPhysicGetTickCount),
                        reinterpret_cast<void**>(&g_orig_AdvPhysicGetTickCount));

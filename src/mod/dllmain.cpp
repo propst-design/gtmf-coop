@@ -37,9 +37,20 @@ void bootstrap_worker() {
     }
     if (!g_running.load()) return;
 
-    bool is_tacgame = false;
-    gtmf::engine::install_all_hooks(is_tacgame);
+    bool is_tacgame = (GetModuleHandleA("adv_interf.codelib") != nullptr);
+    // Start IPC client first so bridge_connected is already true before ThreadPoolInit / SetBattleSeed
     gtmf::coop::LockstepManager::instance().init(slot, is_tacgame);
+    // If a Co-op bridge pipe is listening, give IpcClient up to 300ms to attach before installing hooks
+    {
+        char pipe_name[128];
+        snprintf(pipe_name, sizeof(pipe_name), "\\\\.\\pipe\\gtmf_coop_%d", slot);
+        if (WaitNamedPipeA(pipe_name, 0) || GetLastError() == ERROR_SEM_TIMEOUT) {
+            for (int w = 0; w < 30 && !gtmf::coop::LockstepManager::instance().get_hud_snapshot().bridge_connected; ++w) {
+                Sleep(10);
+            }
+        }
+    }
+    gtmf::engine::install_all_hooks(is_tacgame);
     gtmf::overlay::ensure_hwnd_subclassed_early();
 
     // Wait briefly for d3d11.dll before hooking SwapChain::Present
