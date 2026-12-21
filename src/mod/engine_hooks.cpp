@@ -667,11 +667,13 @@ HWND WINAPI Detour_MainGetForegroundWindow() {
 // Instead of resizing HWND post-init inside Present (which mismatches D3D11
 // depth buffer size & triggers Steam Overlay WndProc recursion), we report
 // the virtual half-monitor geometry BEFORE i_window & i_render initialize!
+std::atomic<bool> g_is_tacgame{false};
 std::atomic<bool> g_has_winpos{false};
 RECT              g_winpos_rect{0, 0, 1280, 960};
 int               g_winpos_x = 0, g_winpos_y = 0, g_winpos_w = 1280, g_winpos_h = 960;
 
 void init_winpos_from_env(bool is_tacgame) {
+    g_is_tacgame.store(is_tacgame);
     g_has_winpos.store(false);
     if (!is_tacgame) return;
     char buf[64] = {};
@@ -713,6 +715,8 @@ void init_winpos_from_env(bool is_tacgame) {
     }
 }
 
+using RegisterClassExA_t     = ATOM(WINAPI*)(const WNDCLASSEXA*);
+using DispatchMessageA_t     = LRESULT(WINAPI*)(const MSG*);
 using GetMonitorInfoA_t      = BOOL(WINAPI*)(HMONITOR, LPMONITORINFO);
 using GetSystemMetrics_t     = int(WINAPI*)(int);
 using EnumDisplaySettingsA_t = BOOL(WINAPI*)(LPCSTR, DWORD, DEVMODEA*);
@@ -726,6 +730,9 @@ using GetKeyboardState_t     = BOOL(WINAPI*)(PBYTE);
 using GetRawInputData_t      = UINT(WINAPI*)(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
 using GetRawInputBuffer_t    = UINT(WINAPI*)(PRAWINPUT, PUINT, UINT);
 
+RegisterClassExA_t     g_orig_MainRegisterClassExA  = nullptr;
+DispatchMessageA_t     g_orig_MainDispatchMessageA  = nullptr;
+WNDPROC                g_orig_game_class_wndproc    = nullptr;
 GetMonitorInfoA_t      g_orig_MainGetMonitorInfoA   = nullptr;
 GetSystemMetrics_t     g_orig_MainGetSystemMetrics  = nullptr;
 CreateWindowExA_t      g_orig_MainCreateWindowExA   = nullptr;
@@ -790,6 +797,56 @@ BOOL WINAPI Detour_RendEnumDisplaySettingsA(LPCSTR dev, DWORD mode, DEVMODEA* dm
     return ok;
 }
 
+bool should_swallow_alt_ping_msg(UINT msg) {
+    if (!coop::LockstepManager::instance().is_lockstep_active()) return false;
+    if ((::GetAsyncKeyState(VK_MENU) & 0x8000) == 0) return false;
+    switch (msg) {
+        case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
+        case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK:
+        case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK:
+            return true;
+        default: return false;
+    }
+}
+
+// Steam-Overlay-safe class WndProc wrapper installed at RegisterClassExA time (zero GWLP_WNDPROC mutation!)
+LRESULT CALLBACK Detour_GameClassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_is_tacgame.load() && coop::LockstepManager::instance().get_hud_snapshot().bridge_connected) {
+        if (msg == WM_ACTIVATEAPP && wp == FALSE) return 0;
+        if (msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE) return 0;
+        if (msg == WM_INPUT && get_real_fg_hwnd() != hwnd) return 0;
+        if (should_swallow_alt_ping_msg(msg)) return 0;
+    }
+    if (g_orig_game_class_wndproc) {
+        return g_orig_game_class_wndproc(hwnd, msg, wp, lp);
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+ATOM WINAPI Detour_MainRegisterClassExA(const WNDCLASSEXA* lpWndClass) {
+    if (lpWndClass && lpWndClass->lpfnWndProc &&
+        lpWndClass->lpfnWndProc != &Detour_GameClassWndProc &&
+        lpWndClass->lpfnWndProc != DefWindowProcA &&
+        lpWndClass->lpfnWndProc != DefWindowProcW) {
+        WNDCLASSEXA copy = *lpWndClass;
+        g_orig_game_class_wndproc = lpWndClass->lpfnWndProc;
+        copy.lpfnWndProc = &Detour_GameClassWndProc;
+        LOG_INFO("Wrapped game class '%s' WndProc=%p cleanly at RegisterClassExA (Steam-Overlay-safe!)",
+                 lpWndClass->lpszClassName ? lpWndClass->lpszClassName : "(atom)",
+                 reinterpret_cast<void*>(g_orig_game_class_wndproc));
+        return g_orig_MainRegisterClassExA ? g_orig_MainRegisterClassExA(&copy) : ::RegisterClassExA(&copy);
+    }
+    return g_orig_MainRegisterClassExA ? g_orig_MainRegisterClassExA(lpWndClass) : ::RegisterClassExA(lpWndClass);
+}
+
+LRESULT WINAPI Detour_MainDispatchMessageA(const MSG* lpMsg) {
+    if (lpMsg && g_is_tacgame.load() && coop::LockstepManager::instance().get_hud_snapshot().bridge_connected) {
+        if (lpMsg->message == WM_INPUT && lpMsg->hwnd && get_real_fg_hwnd() != lpMsg->hwnd) return 0;
+        if (should_swallow_alt_ping_msg(lpMsg->message)) return 0;
+    }
+    return g_orig_MainDispatchMessageA ? g_orig_MainDispatchMessageA(lpMsg) : ::DispatchMessageA(lpMsg);
+}
+
 HWND WINAPI Detour_MainCreateWindowExA(DWORD ex, LPCSTR cls, LPCSTR title, DWORD style,
                                        int x, int y, int w, int h, HWND parent, HMENU menu, HINSTANCE inst, LPVOID lp) {
     bool is_main_win = (parent == nullptr && ((w >= 320 && h >= 200) || w == CW_USEDEFAULT));
@@ -802,7 +859,6 @@ HWND WINAPI Detour_MainCreateWindowExA(DWORD ex, LPCSTR cls, LPCSTR title, DWORD
     if (is_main_win && res) {
         g_game_hwnd.store(res);
         ensure_late_module_hooks();
-        overlay::on_main_hwnd_created(res);
         LOG_INFO("Captured main game HWND=%p at CreateWindowExA (%d,%d) %dx%d style=0x%08lX", res, x, y, w, h, style);
     }
     return res;
@@ -1307,11 +1363,12 @@ void ensure_tactics_vt_hooked(void* intereff) {
 
 void __fastcall Detour_ThreadPoolInit(void* pool, uint32_t num_threads) {
     auto orig = reinterpret_cast<ThreadPoolInit_t>(g_hk_threadpool_init.trampoline);
-    if (coop::LockstepManager::instance().get_hud_snapshot().bridge_connected) {
+    if (g_is_tacgame.load() && coop::LockstepManager::instance().get_hud_snapshot().bridge_connected) {
         LOG_INFO("ThreadPoolInit intercepted: requested=%u -> forcing 1 thread for Co-op determinism", num_threads);
         orig(pool, 1);
     } else {
-        LOG_INFO("ThreadPoolInit (offline SP): keeping native %u threads untouched", num_threads);
+        LOG_INFO("ThreadPoolInit (%s): keeping native %u threads untouched",
+                 g_is_tacgame.load() ? "offline SP" : "OPGAME menu", num_threads);
         orig(pool, num_threads);
     }
 }
@@ -1339,7 +1396,6 @@ void __fastcall Detour_SetBattleSeed(void* objman, uint32_t seed) {
     }
     coop::LockstepManager::instance().on_battle_seed_observed(seed);
     g_det_rand_state.store(seed ^ 0x9E3779B9u);
-    overlay::ensure_hwnd_subclassed_early();
     arm_outer_lockstep_if_ready();
     auto orig = reinterpret_cast<SetBattleSeed_t>(g_hk_set_seed.trampoline);
     orig(objman, seed);
@@ -1952,9 +2008,15 @@ bool install_all_hooks(bool& out_is_tacgame) {
         }
     }
     if (h_main) {
+        hook_iat_entry(h_main, "USER32.dll", "RegisterClassExA",
+                       reinterpret_cast<void*>(&Detour_MainRegisterClassExA),
+                       reinterpret_cast<void**>(&g_orig_MainRegisterClassExA));
         hook_iat_entry(h_main, "USER32.dll", "CreateWindowExA",
                        reinterpret_cast<void*>(&Detour_MainCreateWindowExA),
                        reinterpret_cast<void**>(&g_orig_MainCreateWindowExA));
+        hook_iat_entry(h_main, "USER32.dll", "DispatchMessageA",
+                       reinterpret_cast<void*>(&Detour_MainDispatchMessageA),
+                       reinterpret_cast<void**>(&g_orig_MainDispatchMessageA));
         hook_iat_entry(h_main, "USER32.dll", "GetMonitorInfoA",
                        reinterpret_cast<void*>(&Detour_MainGetMonitorInfoA),
                        reinterpret_cast<void**>(&g_orig_MainGetMonitorInfoA));

@@ -5,7 +5,6 @@
 #include "../common/log.h"
 
 #include <windows.h>
-#include <commctrl.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <d3dcompiler.h>
@@ -17,7 +16,6 @@
 #include <atomic>
 #include <mutex>
 
-#pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
@@ -81,15 +79,12 @@ float4 PSMain(PSIn i) : SV_TARGET {
 }
 )";
 
-using Present_t = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
-using ResizeBuffers_t = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
-
-Present_t g_orig_present = nullptr;
-ResizeBuffers_t g_orig_resize = nullptr;
+using RenderPrePresent_t = void(__fastcall*)(void* render_d3d11);
+hook::InlineHook g_hk_pre_present;
+constexpr uintptr_t BASIC_RENDER_PRE_PRESENT_RVA = 0x86680; // stolen = 18 bytes, called right before [rcx+0x50]->Present()
 
 ID3D11Device*           g_dev = nullptr;
 ID3D11DeviceContext*    g_ctx = nullptr;
-ID3D11RenderTargetView* g_rtv = nullptr;
 ID3D11VertexShader*     g_vs  = nullptr;
 ID3D11PixelShader*      g_ps  = nullptr;
 ID3D11InputLayout*      g_il  = nullptr;
@@ -107,84 +102,20 @@ bool                    g_speed_prev = false;
 bool                    g_user_toggled_hud = false;
 uint16_t                g_speed_idx = 1; // 0=50, 1=100, 2=200
 
-constexpr UINT_PTR COOP_SUBCLASS_ID = 0x47544D50ULL;
+HWND                    g_tracked_hwnd = nullptr;
 
-HWND                    g_subclassed_hwnd = nullptr;
-std::mutex              g_hwnd_mtx;
-
-LRESULT CALLBACK Detour_GameSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR uid, DWORD_PTR) {
-    thread_local int tl_depth = 0;
-    if (tl_depth > 12) {
-        return DefSubclassProc(hwnd, msg, wp, lp);
-    }
-    struct DepthGuard {
-        int& d;
-        DepthGuard(int& v) : d(v) { ++d; }
-        ~DepthGuard() { --d; }
-    } guard(tl_depth);
-
-    if (msg == WM_NCDESTROY) {
-        RemoveWindowSubclass(hwnd, &Detour_GameSubclassProc, uid);
-        std::lock_guard<std::mutex> lk(g_hwnd_mtx);
-        if (g_subclassed_hwnd == hwnd) g_subclassed_hwnd = nullptr;
-        return DefSubclassProc(hwnd, msg, wp, lp);
-    }
-
-    // Keep simulation & rendering alive when unfocused/alt-tabbed in Co-op,
-    // drop background WM_INPUT so only the focused window takes player input,
-    // and swallow Alt+Mouse clicks used for Co-op Tactical Pings so they never
-    // accidentally move/deselect units or trigger local deployment actions!
-    auto snap = coop::LockstepManager::instance().get_hud_snapshot();
-    if (snap.bridge_connected) {
-        if (msg == WM_ACTIVATEAPP && wp == FALSE) return 0;
-        if (msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE) return 0;
-        if (msg == WM_INPUT && engine::get_real_foreground_window() != hwnd) return 0;
-        if (snap.lockstep_active && (GetKeyState(VK_MENU) & 0x8000) != 0) {
-            switch (msg) {
-                case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
-                case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK:
-                case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK:
-                    return 0;
-                default: break;
-            }
-        }
-    }
-    return DefSubclassProc(hwnd, msg, wp, lp);
-}
-
-void ensure_window_hooks(HWND hwnd) {
+// NOTE: Never call SetWindowLongPtr or SetWindowSubclass on the game's HWND!
+// Steam Overlay (gameoverlayrenderer64.dll) hooks SetWindowLongPtrW and enters a
+// 51,000-frame recursive stack overflow (0xC00000FD) when any mod mutates GWLP_WNDPROC
+// before or after Steam Overlay attaches. Instead, engine_hooks.cpp wraps wc.lpfnWndProc
+// cleanly at RegisterClassExA time (100% invisible to Steam Overlay!).
+void track_game_hwnd(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
+    g_tracked_hwnd = hwnd;
     engine::set_game_hwnd(hwnd);
-
-    // SetWindowSubclass is ONLY thread-safe on the thread that owns hwnd (main UI thread)!
-    // Calling SetWindowLongPtrA from a worker thread or mixing ANSI/Unicode thunks with
-    // Steam Overlay (gameoverlayrenderer64.dll) causes a 0xC00000FD stack overflow.
-    DWORD owner_tid = GetWindowThreadProcessId(hwnd, nullptr);
-    if (owner_tid != GetCurrentThreadId()) return;
-
-    std::lock_guard<std::mutex> lk(g_hwnd_mtx);
-    if (g_subclassed_hwnd != hwnd) {
-        if (g_subclassed_hwnd && IsWindow(g_subclassed_hwnd) &&
-            GetWindowThreadProcessId(g_subclassed_hwnd, nullptr) == GetCurrentThreadId()) {
-            RemoveWindowSubclass(g_subclassed_hwnd, &Detour_GameSubclassProc, COOP_SUBCLASS_ID);
-        }
-        if (SetWindowSubclass(hwnd, &Detour_GameSubclassProc, COOP_SUBCLASS_ID, 0)) {
-            g_subclassed_hwnd = hwnd;
-            LOG_INFO("Installed overlay-safe SetWindowSubclass on HWND=%p (TID=%lu)", hwnd, owner_tid);
-            auto snap = coop::LockstepManager::instance().get_hud_snapshot();
-            if (snap.bridge_connected && engine::get_real_foreground_window() != hwnd) {
-                PostMessageA(hwnd, WM_ACTIVATEAPP, TRUE, 0);
-            }
-        }
-    }
-}
-
-void release_rtv() {
-    if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
 }
 
 void release_all_d3d() {
-    release_rtv();
     if (g_ds)  { g_ds->Release(); g_ds = nullptr; }
     if (g_rs)  { g_rs->Release(); g_rs = nullptr; }
     if (g_bs)  { g_bs->Release(); g_bs = nullptr; }
@@ -197,6 +128,13 @@ void release_all_d3d() {
 }
 
 bool ensure_d3d_resources(IDXGISwapChain* sc) {
+    if (g_dev) {
+        ID3D11Device* cur_dev = nullptr;
+        if (SUCCEEDED(sc->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&cur_dev))) && cur_dev) {
+            if (cur_dev != g_dev) release_all_d3d();
+            cur_dev->Release();
+        }
+    }
     if (!g_dev) {
         if (FAILED(sc->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&g_dev))) || !g_dev) {
             return false;
@@ -252,15 +190,7 @@ bool ensure_d3d_resources(IDXGISwapChain* sc) {
         dsd.StencilEnable = FALSE;
         g_dev->CreateDepthStencilState(&dsd, &g_ds);
     }
-
-    if (!g_rtv) {
-        ID3D11Texture2D* bb = nullptr;
-        if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb))) && bb) {
-            g_dev->CreateRenderTargetView(bb, nullptr, &g_rtv);
-            bb->Release();
-        }
-    }
-    return g_rtv && g_vs && g_ps && g_il && g_vb && g_bs;
+    return g_dev && g_ctx && g_vs && g_ps && g_il && g_vb && g_bs;
 }
 
 void push_rect(float x, float y, float w, float h, float r, float g, float b, float a, float sw, float sh) {
@@ -656,7 +586,7 @@ void render_diegetic_markers(const coop::HudSnapshot& snap, float sw, float sh) 
 
 void poll_hotkeys(const coop::HudSnapshot& snap) {
     // Only process hotkeys for the currently focused window (critical for 1-PC 2-instance testing!)
-    if (g_subclassed_hwnd && engine::get_real_foreground_window() != g_subclassed_hwnd) {
+    if (g_tracked_hwnd && engine::get_real_foreground_window() != g_tracked_hwnd) {
         g_f8_prev = g_f9_prev = g_f10_prev = g_speed_prev = false;
         return;
     }
@@ -695,7 +625,7 @@ void poll_hotkeys(const coop::HudSnapshot& snap) {
 void render_hud(IDXGISwapChain* sc) {
     DXGI_SWAP_CHAIN_DESC desc{};
     sc->GetDesc(&desc);
-    ensure_window_hooks(desc.OutputWindow);
+    track_game_hwnd(desc.OutputWindow);
     auto snap = coop::LockstepManager::instance().get_hud_snapshot();
     poll_hotkeys(snap);
     if (!g_visible.load()) return;
@@ -784,9 +714,21 @@ void render_hud(IDXGISwapChain* sc) {
 
     if (g_verts.empty()) return;
 
+    // Create transient RTV for this frame's backbuffer and release right after Draw()
+    // so we NEVER hold a backbuffer reference across IDXGISwapChain::ResizeBuffers!
+    ID3D11Texture2D* bb = nullptr;
+    ID3D11RenderTargetView* frame_rtv = nullptr;
+    if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb))) || !bb) return;
+    HRESULT hr_rtv = g_dev->CreateRenderTargetView(bb, nullptr, &frame_rtv);
+    bb->Release();
+    if (FAILED(hr_rtv) || !frame_rtv) return;
+
     // Upload vertices
     D3D11_MAPPED_SUBRESOURCE ms{};
-    if (FAILED(g_ctx->Map(g_vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) return;
+    if (FAILED(g_ctx->Map(g_vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+        frame_rtv->Release();
+        return;
+    }
     memcpy(ms.pData, g_verts.data(), g_verts.size() * sizeof(Vertex2D));
     g_ctx->Unmap(g_vb, 0);
 
@@ -823,7 +765,7 @@ void render_hud(IDXGISwapChain* sc) {
     // Draw overlay
     D3D11_VIEWPORT vp{0.0f, 0.0f, sw, sh, 0.0f, 1.0f};
     g_ctx->RSSetViewports(1, &vp);
-    g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
+    g_ctx->OMSetRenderTargets(1, &frame_rtv, nullptr);
     FLOAT bf[4] = {0, 0, 0, 0};
     g_ctx->OMSetBlendState(g_bs, bf, 0xFFFFFFFF);
     g_ctx->OMSetDepthStencilState(g_ds, 0);
@@ -837,8 +779,9 @@ void render_hud(IDXGISwapChain* sc) {
     g_ctx->PSSetShader(g_ps, nullptr, 0);
     g_ctx->Draw(static_cast<UINT>(g_verts.size()), 0);
 
-    // Restore D3D11 state
+    // Restore D3D11 state & release transient backbuffer RTV
     g_ctx->OMSetRenderTargets(1, &prev_rtv, prev_dsv);
+    frame_rtv->Release();
     if (prev_rtv) prev_rtv->Release();
     if (prev_dsv) prev_dsv->Release();
     if (num_vp > 0) g_ctx->RSSetViewports(1, &prev_vp);
@@ -857,71 +800,39 @@ void render_hud(IDXGISwapChain* sc) {
     g_ctx->IASetPrimitiveTopology(prev_topo);
 }
 
-HRESULT STDMETHODCALLTYPE Detour_Present(IDXGISwapChain* sc, UINT sync, UINT flags) {
-    render_hud(sc);
-    return g_orig_present(sc, sync, flags);
-}
-
-HRESULT STDMETHODCALLTYPE Detour_ResizeBuffers(IDXGISwapChain* sc, UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags) {
-    release_rtv();
-    return g_orig_resize(sc, count, w, h, fmt, flags);
+void __fastcall Detour_RenderPrePresent(void* render_d3d11) {
+    auto orig = reinterpret_cast<RenderPrePresent_t>(g_hk_pre_present.trampoline);
+    orig(render_d3d11);
+    if (render_d3d11) {
+        auto* sc = *reinterpret_cast<IDXGISwapChain**>(reinterpret_cast<uintptr_t>(render_d3d11) + 0x50);
+        if (sc) render_hud(sc);
+    }
 }
 
 } // namespace
 
 bool init() {
-    // Create a hidden dummy window + D3D11 swapchain to locate IDXGISwapChain vtable safely
-    WNDCLASSEXA wc{};
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = DefWindowProcA;
-    wc.hInstance = GetModuleHandleA(nullptr);
-    wc.lpszClassName = "GTMF_Coop_DummyD3D";
-    RegisterClassExA(&wc);
-    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "", WS_OVERLAPPEDWINDOW,
-                                0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr);
-    if (!hwnd) return false;
-
-    DXGI_SWAP_CHAIN_DESC sd{};
-    sd.BufferCount = 1;
-    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sd.OutputWindow = hwnd;
-    sd.SampleDesc.Count = 1;
-    sd.Windowed = TRUE;
-    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-
-    IDXGISwapChain* sc = nullptr;
-    ID3D11Device* dev = nullptr;
-    ID3D11DeviceContext* ctx = nullptr;
-    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
-    HRESULT hr = D3D11CreateDeviceAndSwapChain(
-        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &fl, 1,
-        D3D11_SDK_VERSION, &sd, &sc, &dev, nullptr, &ctx);
-
-    bool ok = false;
-    if (SUCCEEDED(hr) && sc) {
-        // IDXGISwapChain::Present is vtable slot 8 (offset 0x40); ResizeBuffers is slot 13 (offset 0x68)
-        ok = hook::swap_vtable_slot(sc, 8 * sizeof(void*),
-                                    reinterpret_cast<void*>(&Detour_Present),
-                                    reinterpret_cast<void**>(&g_orig_present));
-        hook::swap_vtable_slot(sc, 13 * sizeof(void*),
-                               reinterpret_cast<void*>(&Detour_ResizeBuffers),
-                               reinterpret_cast<void**>(&g_orig_resize));
-        sc->Release();
-        if (ctx) ctx->Release();
-        if (dev) dev->Release();
-        LOG_INFO("D3D11 overlay Present hook installed: %s", ok ? "OK" : "FAILED");
-    } else {
-        LOG_WARN("D3D11CreateDeviceAndSwapChain dummy failed: 0x%08lX", hr);
+    // Hook basic_render.codelib's own pre-Present helper (+0x86680) instead of mutating
+    // dxgi.dll's IDXGISwapChain vtable — 100% invisible to Steam Overlay (gameoverlayrenderer64.dll)
+    // so it can NEVER trigger recursive Present/ResizeBuffers stack overflows in opgame or tacgame!
+    HMODULE h_rend = GetModuleHandleA("basic_render.codelib");
+    if (!h_rend) {
+        LOG_WARN("D3D11 overlay init: basic_render.codelib not loaded");
+        return false;
     }
-
-    DestroyWindow(hwnd);
-    UnregisterClassA(wc.lpszClassName, wc.hInstance);
+    auto* target = reinterpret_cast<uint8_t*>(h_rend) + BASIC_RENDER_PRE_PRESENT_RVA;
+    static const uint8_t kExpected[11] = {0x48,0x8B,0xC4, 0x57, 0x48,0x81,0xEC,0x90,0x03,0x00,0x00};
+    if (memcmp(target, kExpected, sizeof(kExpected)) != 0) {
+        LOG_WARN("D3D11 overlay init: basic_render+0x86680 prologue mismatch");
+        return false;
+    }
+    bool ok = hook::install_inline(g_hk_pre_present, target, reinterpret_cast<void*>(&Detour_RenderPrePresent), 18);
+    LOG_INFO("D3D11 overlay basic_render+0x86680 hook installed (Steam-Overlay-safe): %s", ok ? "OK" : "FAILED");
     return ok;
 }
 
-void ensure_hwnd_subclassed_early() {
-    if (g_subclassed_hwnd) return;
+void ensure_hwnd_tracked_early() {
+    if (g_tracked_hwnd) return;
     struct FindCtx { DWORD pid; HWND found; } ctx{GetCurrentProcessId(), nullptr};
     EnumWindows([](HWND h, LPARAM lp) -> BOOL {
         auto* c = reinterpret_cast<FindCtx*>(lp);
@@ -940,23 +851,12 @@ void ensure_hwnd_subclassed_early() {
         return TRUE;
     }, reinterpret_cast<LPARAM>(&ctx));
     if (ctx.found) {
-        ensure_window_hooks(ctx.found);
+        track_game_hwnd(ctx.found);
     }
-}
-
-void on_main_hwnd_created(void* hwnd) {
-    ensure_window_hooks(static_cast<HWND>(hwnd));
 }
 
 void shutdown() {
-    {
-        std::lock_guard<std::mutex> lk(g_hwnd_mtx);
-        if (g_subclassed_hwnd && IsWindow(g_subclassed_hwnd) &&
-            GetWindowThreadProcessId(g_subclassed_hwnd, nullptr) == GetCurrentThreadId()) {
-            RemoveWindowSubclass(g_subclassed_hwnd, &Detour_GameSubclassProc, COOP_SUBCLASS_ID);
-            g_subclassed_hwnd = nullptr;
-        }
-    }
+    hook::remove_inline(g_hk_pre_present);
     release_all_d3d();
 }
 

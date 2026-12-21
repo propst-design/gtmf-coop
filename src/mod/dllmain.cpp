@@ -54,14 +54,13 @@ void bootstrap_worker() {
         }
     }
     gtmf::engine::install_all_hooks(is_tacgame);
-    gtmf::overlay::ensure_hwnd_subclassed_early();
+    gtmf::overlay::ensure_hwnd_tracked_early();
 
-    // Wait briefly for d3d11.dll before hooking SwapChain::Present
+    // Hook basic_render.codelib pre-Present helper (zero dxgi.dll vtable mutation!)
     for (int i = 0; i < 200 && g_running.load(); ++i) {
         gtmf::engine::ensure_late_module_hooks();
-        gtmf::overlay::ensure_hwnd_subclassed_early();
-        if (GetModuleHandleA("d3d11.dll")) {
-            Sleep(250);
+        gtmf::overlay::ensure_hwnd_tracked_early();
+        if (GetModuleHandleA("basic_render.codelib")) {
             gtmf::overlay::init();
             break;
         }
@@ -70,7 +69,7 @@ void bootstrap_worker() {
 
     while (g_running.load()) {
         gtmf::engine::ensure_late_module_hooks();
-        gtmf::overlay::ensure_hwnd_subclassed_early();
+        gtmf::overlay::ensure_hwnd_tracked_early();
         gtmf::engine::poll_background_actions();
         Sleep(50);
     }
