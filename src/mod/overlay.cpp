@@ -12,6 +12,7 @@
 #include <string>
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include <atomic>
 #include <mutex>
 
@@ -56,7 +57,7 @@ struct Vertex2D {
     float r, g, b, a;
 };
 
-constexpr size_t MAX_VERTS = 16384;
+constexpr size_t MAX_VERTS = 65536;
 
 const char* g_hlsl = R"(
 struct VSIn {
@@ -268,6 +269,364 @@ void push_text(float x, float y, float scale, const char* txt, float r, float g,
     }
 }
 
+void push_tri(float x0, float y0, float x1, float y1, float x2, float y2,
+              float r, float g, float b, float a, float sw, float sh) {
+    if (g_verts.size() + 3 > MAX_VERTS) return;
+    auto nx = [&](float x) { return (x / sw) * 2.0f - 1.0f; };
+    auto ny = [&](float y) { return 1.0f - (y / sh) * 2.0f; };
+    g_verts.push_back({nx(x0), ny(y0), r, g, b, a});
+    g_verts.push_back({nx(x1), ny(y1), r, g, b, a});
+    g_verts.push_back({nx(x2), ny(y2), r, g, b, a});
+}
+
+void push_line(float x0, float y0, float x1, float y1, float thick,
+               float r, float g, float b, float a, float sw, float sh) {
+    if (g_verts.size() + 6 > MAX_VERTS) return;
+    float dx = x1 - x0, dy = y1 - y0;
+    float len = sqrtf(dx*dx + dy*dy);
+    if (len < 0.001f) return;
+    float px = (-dy / len) * (thick * 0.5f);
+    float py = ( dx / len) * (thick * 0.5f);
+    push_tri(x0 + px, y0 + py, x1 + px, y1 + py, x1 - px, y1 - py, r, g, b, a, sw, sh);
+    push_tri(x0 + px, y0 + py, x1 - px, y1 - py, x0 - px, y0 - py, r, g, b, a, sw, sh);
+}
+
+void push_ring(float cx, float cy, float radius, float thick, int segs,
+               float r, float g, float b, float a, float sw, float sh) {
+    constexpr float TWO_PI = 6.283185307f;
+    float r_in = radius - thick * 0.5f;
+    float r_out = radius + thick * 0.5f;
+    if (r_in < 0.5f) r_in = 0.5f;
+    for (int i = 0; i < segs; ++i) {
+        float a0 = (static_cast<float>(i) / segs) * TWO_PI;
+        float a1 = (static_cast<float>(i + 1) / segs) * TWO_PI;
+        float c0 = cosf(a0), s0 = sinf(a0);
+        float c1 = cosf(a1), s1 = sinf(a1);
+        push_tri(cx + c0*r_in,  cy + s0*r_in,
+                 cx + c0*r_out, cy + s0*r_out,
+                 cx + c1*r_out, cy + s1*r_out, r, g, b, a, sw, sh);
+        push_tri(cx + c0*r_in,  cy + s0*r_in,
+                 cx + c1*r_out, cy + s1*r_out,
+                 cx + c1*r_in,  cy + s1*r_in,  r, g, b, a, sw, sh);
+    }
+}
+
+void push_diamond(float cx, float cy, float rad, float thick,
+                  float r, float g, float b, float a, float sw, float sh) {
+    push_line(cx, cy - rad, cx + rad, cy, thick, r, g, b, a, sw, sh);
+    push_line(cx + rad, cy, cx, cy + rad, thick, r, g, b, a, sw, sh);
+    push_line(cx, cy + rad, cx - rad, cy, thick, r, g, b, a, sw, sh);
+    push_line(cx - rad, cy, cx, cy - rad, thick, r, g, b, a, sw, sh);
+}
+
+void push_corner_brackets(float cx, float cy, float hw, float hh, float arm, float thick,
+                          float r, float g, float b, float a, float sw, float sh) {
+    // Top-left
+    push_rect(cx - hw, cy - hh, arm, thick, r, g, b, a, sw, sh);
+    push_rect(cx - hw, cy - hh, thick, arm, r, g, b, a, sw, sh);
+    // Top-right
+    push_rect(cx + hw - arm, cy - hh, arm, thick, r, g, b, a, sw, sh);
+    push_rect(cx + hw - thick, cy - hh, thick, arm, r, g, b, a, sw, sh);
+    // Bottom-left
+    push_rect(cx - hw, cy + hh - thick, arm, thick, r, g, b, a, sw, sh);
+    push_rect(cx - hw, cy + hh - arm, thick, arm, r, g, b, a, sw, sh);
+    // Bottom-right
+    push_rect(cx + hw - arm, cy + hh - thick, arm, thick, r, g, b, a, sw, sh);
+    push_rect(cx + hw - thick, cy + hh - arm, thick, arm, r, g, b, a, sw, sh);
+}
+
+void push_pill_tag(float cx, float y, float scale, const char* txt,
+                   float ar, float ag, float ab, float alpha, float sw, float sh) {
+    size_t len = strlen(txt);
+    float tw = static_cast<float>(len) * 6.0f * scale;
+    float th = 7.0f * scale;
+    float pad_x = 5.0f;
+    float pad_y = 3.0f;
+    float bx = cx - (tw * 0.5f) - pad_x;
+    float bw = tw + pad_x * 2.0f;
+    float bh = th + pad_y * 2.0f;
+    // Drop shadow + military dark slate pill + accent left bar + crisp border
+    push_rect(bx + 1.5f, y + 1.5f, bw, bh, 0.0f, 0.0f, 0.0f, 0.45f * alpha, sw, sh);
+    push_rect(bx, y, bw, bh, 0.06f, 0.08f, 0.07f, 0.84f * alpha, sw, sh);
+    push_rect(bx, y, 2.5f, bh, ar, ag, ab, 0.98f * alpha, sw, sh);
+    push_rect(bx, y, bw, 1.0f, ar, ag, ab, 0.55f * alpha, sw, sh);
+    push_rect(bx, y + bh - 1.0f, bw, 1.0f, ar, ag, ab, 0.55f * alpha, sw, sh);
+    push_rect(bx + bw - 1.0f, y, 1.0f, bh, ar, ag, ab, 0.55f * alpha, sw, sh);
+    push_text(bx + pad_x + 1.0f, y + pad_y, scale, txt, 0.95f, 0.97f, 0.93f, alpha, sw, sh);
+}
+
+bool project_world_to_screen(const float vp[16], float wx, float wy, float wz,
+                             float sw, float sh, float& out_sx, float& out_sy, bool& out_in_front) {
+    float cx = wx*vp[0] + wy*vp[4] + wz*vp[8]  + vp[12];
+    float cy = wx*vp[1] + wy*vp[5] + wz*vp[9]  + vp[13];
+    float cw = wx*vp[3] + wy*vp[7] + wz*vp[11] + vp[15];
+    if (fabsf(cw) < 1e-5f) return false;
+    out_in_front = (cw > 0.0f);
+    float inv_w = 1.0f / fabsf(cw);
+    float ndc_x = cx * inv_w;
+    float ndc_y = cy * inv_w;
+    if (cw < 0.0f) {
+        ndc_x = -ndc_x;
+        ndc_y = -ndc_y;
+    }
+    out_sx = (ndc_x * 0.5f + 0.5f) * sw;
+    out_sy = (0.5f - ndc_y * 0.5f) * sh;
+    return std::isfinite(out_sx) && std::isfinite(out_sy);
+}
+
+struct EdgeSlot { float x, y; };
+
+void push_edge_indicator(float sx, float sy, bool in_front, float sw, float sh,
+                         const char* label, float r, float g, float b, float alpha,
+                         std::vector<EdgeSlot>& placed) {
+    float cx = sw * 0.5f, cy = sh * 0.5f;
+    float dx = sx - cx, dy = sy - cy;
+    float len = sqrtf(dx*dx + dy*dy);
+    if (len < 1.0f) { dx = 0.0f; dy = -1.0f; len = 1.0f; }
+    dx /= len; dy /= len;
+    if (!in_front && dy < 0.25f) {
+        dy = (dy < 0.0f) ? -dy : dy;
+    }
+    // Keep clear of top toolbar (62px) and bottom platoon/unit cards (126px)!
+    float left_b = 46.0f, right_b = sw - 46.0f;
+    float top_b  = 64.0f, bot_b   = sh - 126.0f;
+    float t = 1e9f;
+    if (dx >  1e-4f) { float c = (right_b - cx) / dx; if (c < t) t = c; }
+    if (dx < -1e-4f) { float c = (left_b  - cx) / dx; if (c < t) t = c; }
+    if (dy >  1e-4f) { float c = (bot_b   - cy) / dy; if (c < t) t = c; }
+    if (dy < -1e-4f) { float c = (top_b   - cy) / dy; if (c < t) t = c; }
+    float ex = cx + dx * t;
+    float ey = cy + dy * t;
+
+    // Directional pointing chevron triangle
+    float tip_x = ex + dx * 10.0f, tip_y = ey + dy * 10.0f;
+    float px = -dy, py = dx;
+    float b1_x = ex - dx * 5.0f + px * 6.5f, b1_y = ey - dy * 5.0f + py * 6.5f;
+    float b2_x = ex - dx * 5.0f - px * 6.5f, b2_y = ey - dy * 5.0f - py * 6.5f;
+    push_tri(tip_x, tip_y, b1_x, b1_y, b2_x, b2_y, r, g, b, alpha, sw, sh);
+
+    // Compact label nudged inward and decluttered against already-placed edge badges!
+    float lx = ex - dx * 36.0f;
+    float ly = ey - dy * 18.0f - 7.0f;
+    if (lx < 58.0f) lx = 58.0f;
+    if (lx > sw - 58.0f) lx = sw - 58.0f;
+    if (ly < top_b + 4.0f) ly = top_b + 4.0f;
+    if (ly > bot_b - 18.0f) ly = bot_b - 18.0f;
+    for (int iter = 0; iter < 6; ++iter) {
+        bool hit = false;
+        for (const auto& p : placed) {
+            if (fabsf(p.x - lx) < 84.0f && fabsf(p.y - ly) < 17.0f) {
+                ly += (ly > sh * 0.5f) ? -18.0f : 18.0f;
+                hit = true;
+                break;
+            }
+        }
+        if (!hit) break;
+    }
+    placed.push_back({lx, ly});
+    push_pill_tag(lx, ly, 1.05f, label, r, g, b, alpha, sw, sh);
+}
+
+void role_color(uint8_t role, float& r, float& g, float& b) {
+    if (role == 0) { r = 0.94f; g = 0.76f; b = 0.28f; } // Host: Warm Tactical Brass/Gold
+    else           { r = 0.26f; g = 0.86f; b = 0.94f; } // Client: Crisp Tactical Cyan
+}
+
+void render_diegetic_markers(const coop::HudSnapshot& snap, float sw, float sh) {
+    if (!snap.lockstep_active) return;
+    engine::DiegeticScene sc;
+    if (!engine::get_diegetic_scene(sc)) return;
+
+    uint64_t now_ms = GetTickCount64();
+    float time_sec = static_cast<float>(now_ms % 600000ULL) / 1000.0f;
+
+    float pr, pg, pb;
+    role_color(sc.peer_role, pr, pg, pb);
+    const char* peer_short = snap.peer_name.empty() ? (sc.peer_role == 0 ? "HOST" : "CLIENT") : snap.peer_name.c_str();
+    std::vector<EdgeSlot> placed_edges;
+
+    // ------------------------------------------------------------------
+    // 1. Partner Camera / View Reticle (3D world + 2D Tactical Map)
+    // ------------------------------------------------------------------
+    if (sc.has_peer_cam) {
+        float sx = 0, sy = 0;
+        bool in_front = false;
+        if (project_world_to_screen(sc.view_proj, sc.peer_cam[0], sc.peer_cam[1] + 1.5f, sc.peer_cam[2],
+                                    sw, sh, sx, sy, in_front)) {
+            float dx_w = sc.peer_cam[0] - sc.local_look[0];
+            float dz_w = sc.peer_cam[2] - sc.local_look[2];
+            int dist_m = static_cast<int>(sqrtf(dx_w*dx_w + dz_w*dz_w));
+            bool on_screen = in_front && sx >= 24.0f && sx <= sw - 24.0f && sy >= 56.0f && sy <= sh - 116.0f;
+            if (on_screen) {
+                // Fade down gently when partner is looking right at our screen center so it never distracts
+                float d_center = sqrtf((sx - sw*0.5f)*(sx - sw*0.5f) + (sy - sh*0.5f)*(sy - sh*0.5f));
+                float alpha = (d_center < 110.0f) ? (0.20f + 0.65f * (d_center / 110.0f)) : 0.85f;
+                float hw = sc.local_map_open ? 28.0f : 18.0f;
+                float hh = sc.local_map_open ? 18.0f : 12.0f;
+                push_corner_brackets(sx, sy, hw, hh, 7.0f, 1.8f, pr, pg, pb, alpha, sw, sh);
+                // Tiny center reticle dot
+                push_rect(sx - 1.5f, sy - 1.5f, 3.0f, 3.0f, pr, pg, pb, alpha * 0.9f, sw, sh);
+                char tag[48];
+                snprintf(tag, sizeof(tag), "%s %s", peer_short, sc.peer_map_open ? "[MAP]" : "VIEW");
+                push_pill_tag(sx, sy + hh + 4.0f, 1.0f, tag, pr, pg, pb, alpha * 0.92f, sw, sh);
+            } else if (dist_m > 80) {
+                char tag[48];
+                snprintf(tag, sizeof(tag), "%s %dm", peer_short, dist_m);
+                push_edge_indicator(sx, sy, in_front, sw, sh, tag, pr, pg, pb, 0.72f, placed_edges);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 2. Soft Platoon Claim Badges & Partner Selected / Ordered Units
+    // ------------------------------------------------------------------
+    struct Cluster {
+        float sx, sy;
+        int   peer_sel_count;
+        bool  has_order;
+        uint8_t order_role;
+        float order_age;
+        uint8_t claim_owner;
+    };
+    std::vector<Cluster> clusters;
+
+    for (const auto& u : sc.unit_markers) {
+        float sx = 0, sy = 0;
+        bool in_front = false;
+        if (!project_world_to_screen(sc.view_proj, u.x, u.y + 4.0f, u.z, sw, sh, sx, sy, in_front)) continue;
+        if (!in_front || sx < 16.0f || sx > sw - 16.0f || sy < 54.0f || sy > sh - 112.0f) continue;
+
+        // Per-unit crisp diegetic chevron when partner has this unit selected
+        if (u.peer_selected) {
+            float bob = sinf(time_sec * 4.5f) * 2.0f;
+            float cy = sy - 10.0f + bob;
+            // Subtle dark outline + crisp downward chevron
+            push_tri(sx, cy + 7.0f, sx - 6.5f, cy - 1.0f, sx + 6.5f, cy - 1.0f, 0.04f, 0.05f, 0.05f, 0.78f, sw, sh);
+            push_tri(sx, cy + 5.2f, sx - 4.8f, cy,        sx + 4.8f, cy,        pr, pg, pb, 0.95f, sw, sh);
+        }
+
+        // Per-unit expanding pulse ring when partner just issued an order!
+        if (u.peer_ordered && u.order_age_sec < 4.0f) {
+            float orr, org, orb;
+            role_color(u.order_sender_role, orr, org, orb);
+            float fade = 1.0f - (u.order_age_sec / 4.0f);
+            float phase = fmodf(u.order_age_sec, 1.0f);
+            push_ring(sx, sy, 8.0f + phase * 18.0f, 1.8f, 20, orr, org, orb, fade * (1.0f - phase) * 0.95f, sw, sh);
+        }
+
+        // Cluster nearby screen markers (within 42px) so platoon text badges never overlap!
+        bool merged = false;
+        for (auto& c : clusters) {
+            float d2 = (c.sx - sx)*(c.sx - sx) + (c.sy - sy)*(c.sy - sy);
+            if (d2 < 42.0f * 42.0f) {
+                if (u.peer_selected) c.peer_sel_count++;
+                if (u.peer_ordered && (!c.has_order || u.order_age_sec < c.order_age)) {
+                    c.has_order = true;
+                    c.order_role = u.order_sender_role;
+                    c.order_age = u.order_age_sec;
+                }
+                if (u.claim_owner && !c.claim_owner) c.claim_owner = u.claim_owner;
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) {
+            clusters.push_back({sx, sy, u.peer_selected ? 1 : 0, u.peer_ordered,
+                                u.order_sender_role, u.order_age_sec, u.claim_owner});
+        }
+    }
+
+    for (const auto& c : clusters) {
+        float y_cursor = c.sy - 26.0f;
+        if (c.has_order && c.order_age < 4.0f) {
+            float orr, org, orb;
+            role_color(c.order_role, orr, org, orb);
+            float fade = (c.order_age > 2.8f) ? (1.0f - (c.order_age - 2.8f) / 1.2f) : 1.0f;
+            char tag[48];
+            snprintf(tag, sizeof(tag), "%s ORDER", c.order_role == 0 ? "HOST" : "CLIENT");
+            push_pill_tag(c.sx, y_cursor, 1.05f, tag, orr, org, orb, fade * 0.95f, sw, sh);
+            y_cursor -= 16.0f;
+        } else if (c.peer_sel_count > 0) {
+            char tag[48];
+            if (c.peer_sel_count > 1) snprintf(tag, sizeof(tag), "%s (%d)", peer_short, c.peer_sel_count);
+            else                      snprintf(tag, sizeof(tag), "%s", peer_short);
+            push_pill_tag(c.sx, y_cursor, 1.0f, tag, pr, pg, pb, 0.88f, sw, sh);
+            y_cursor -= 15.0f;
+        }
+        if (c.claim_owner == 1 || c.claim_owner == 2) {
+            float cr, cg, cb;
+            role_color(c.claim_owner == 1 ? 0 : 1, cr, cg, cb);
+            const char* ctag = (c.claim_owner == 1) ? "[H] HOST" : "[C] CLIENT";
+            push_pill_tag(c.sx, y_cursor, 1.0f, ctag, cr, cg, cb, 0.92f, sw, sh);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 3. Tactical World/Map Pings (MOVE / ENEMY / DEFEND) + Off-Screen Arrows
+    // ------------------------------------------------------------------
+    std::vector<EdgeSlot> placed_ping_tags;
+    for (const auto& pg_item : sc.pings) {
+        float age = static_cast<float>(now_ms - pg_item.created_ms) / 1000.0f;
+        if (age < 0.0f || age > 8.0f) continue;
+
+        float fade = (age > 6.5f) ? (1.0f - (age - 6.5f) / 1.5f) : 1.0f;
+        float pop  = (age < 0.22f) ? (0.4f + 0.6f * (age / 0.22f)) : 1.0f;
+
+        float r = 0.28f, g = 0.88f, b = 0.96f;
+        const char* kname = "MOVE";
+        if (pg_item.kind == 1) { r = 0.96f; g = 0.30f; b = 0.22f; kname = "ENEMY"; }
+        else if (pg_item.kind == 2) { r = 0.30f; g = 0.88f; b = 0.48f; kname = "DEFEND"; }
+
+        float sx = 0, sy = 0;
+        bool in_front = false;
+        if (!project_world_to_screen(sc.view_proj, pg_item.x, pg_item.y + 1.5f, pg_item.z,
+                                     sw, sh, sx, sy, in_front)) continue;
+
+        float dx_w = pg_item.x - sc.local_look[0];
+        float dz_w = pg_item.z - sc.local_look[2];
+        int dist_m = static_cast<int>(sqrtf(dx_w*dx_w + dz_w*dz_w));
+
+        bool on_screen = in_front && sx >= 24.0f && sx <= sw - 24.0f && sy >= 56.0f && sy <= sh - 116.0f;
+        const char* who = (pg_item.sender_role == 0) ? "HOST" : "CLIENT";
+        if (on_screen) {
+            // Dual expanding radar ripple rings
+            float r1 = fmodf(age, 1.4f) / 1.4f;
+            float r2 = fmodf(age + 0.7f, 1.4f) / 1.4f;
+            push_ring(sx, sy, (8.0f + r1 * 28.0f) * pop, 2.0f, 24, r, g, b, fade * (1.0f - r1) * 0.90f, sw, sh);
+            push_ring(sx, sy, (8.0f + r2 * 28.0f) * pop, 1.4f, 24, r, g, b, fade * (1.0f - r2) * 0.65f, sw, sh);
+            // Crisp military diamond + crosshair center
+            push_diamond(sx, sy, 10.0f * pop, 2.2f, r, g, b, fade * 0.98f, sw, sh);
+            push_line(sx - 15.0f*pop, sy, sx - 5.0f*pop, sy, 1.6f, r, g, b, fade * 0.9f, sw, sh);
+            push_line(sx + 5.0f*pop,  sy, sx + 15.0f*pop, sy, 1.6f, r, g, b, fade * 0.9f, sw, sh);
+            push_line(sx, sy - 15.0f*pop, sx, sy - 5.0f*pop, 1.6f, r, g, b, fade * 0.9f, sw, sh);
+            push_line(sx, sy + 5.0f*pop,  sx, sy + 15.0f*pop, 1.6f, r, g, b, fade * 0.9f, sw, sh);
+            push_rect(sx - 2.0f, sy - 2.0f, 4.0f, 4.0f, 1.0f, 0.98f, 0.94f, fade, sw, sh);
+
+            char tag[48];
+            snprintf(tag, sizeof(tag), "%s: %s", who, kname);
+            float ty = sy - 30.0f;
+            for (int iter = 0; iter < 5; ++iter) {
+                bool hit = false;
+                for (const auto& pt : placed_ping_tags) {
+                    if (fabsf(pt.x - sx) < 88.0f && fabsf(pt.y - ty) < 17.0f) {
+                        ty -= 18.0f;
+                        hit = true;
+                        break;
+                    }
+                }
+                if (!hit) break;
+            }
+            if (ty < 56.0f) ty = 56.0f;
+            placed_ping_tags.push_back({sx, ty});
+            push_pill_tag(sx, ty, 1.15f, tag, r, g, b, fade * 0.98f, sw, sh);
+        } else {
+            char tag[48];
+            snprintf(tag, sizeof(tag), "%s %dm", kname, dist_m);
+            push_edge_indicator(sx, sy, in_front, sw, sh, tag, r, g, b, fade * 0.95f, placed_edges);
+        }
+    }
+}
+
 void poll_hotkeys(const coop::HudSnapshot& snap) {
     // Only process hotkeys for the currently focused window (critical for 1-PC 2-instance testing!)
     if (g_subclassed_hwnd && GetForegroundWindow() != g_subclassed_hwnd) {
@@ -324,10 +683,13 @@ void render_hud(IDXGISwapChain* sc) {
     bool show_deploy_bar = snap.lockstep_active && !snap.battle_started && !snap.desync_detected;
 
     g_verts.clear();
+    // Draw diegetic 3D / 2D tactical co-op markers underneath the top-left status card
+    render_diegetic_markers(snap, sw, sh);
+
     // Position cleanly below the game's top tactical toolbar (never overlapping icons)
     float px = 12.0f;
     float py = (sh * 0.105f > 56.0f) ? (sh * 0.105f) : 56.0f;
-    float pw = 516.0f;
+    float pw = 548.0f;
     float ph = (snap.desync_detected || show_deploy_bar) ? 102.0f : 76.0f;
 
     // Subtle drop shadow + dark military slate card + olive/brass header accent
@@ -353,7 +715,7 @@ void render_hud(IDXGISwapChain* sc) {
              snap.peer_connected ? (snap.peer_name.empty() ? "LINKED" : snap.peer_name.c_str()) : "NONE",
              snap.rtt_ms, snap.current_turn, snap.speed_x100 / 100.0f,
              snap.paused ? "[PAUSED]" : (snap.stalled ? "[SYNCING]" : ""));
-    snprintf(line3, sizeof(line3), "SEED:%08X  DT1:%08X  ORD:%u/%u  [F9 HUD  F10 PAUSE  ^F10 SPD]",
+    snprintf(line3, sizeof(line3), "SEED:%08X DT1:%08X ORD:%u/%u [F9 HUD F10 PAUSE ALT+CLK PING ALT+T]",
              snap.battle_seed, snap.last_dt1_hash, snap.orders_sent, snap.orders_executed);
 
     push_text(px + 28.0f, py + 10.0f, 1.45f, line1, 0.95f, 0.97f, 0.91f, 1.0f, sw, sh);

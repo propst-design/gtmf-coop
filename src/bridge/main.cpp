@@ -507,8 +507,12 @@ public:
         case MsgType::TacImageBegin:
         case MsgType::TacImageChunk:
         case MsgType::TacImageEnd:
-        case MsgType::BattleSeedSync: {
-            // Forward Host's battle handoff packets directly to remote peer
+        case MsgType::BattleSeedSync:
+        case MsgType::PeerPresence:
+        case MsgType::TacticalPing:
+        case MsgType::PlatoonClaim:
+        case MsgType::PeerOrderFlash: {
+            // Forward handoff & out-of-band diegetic marker packets directly to remote peer
             queue_peer(type, data, len);
             break;
         }
@@ -674,6 +678,13 @@ public:
                 std::lock_guard<std::mutex> lk(mtx);
                 memcpy(&synced_battle_seed, data, 4);
             }
+            queue_pipe(type, data, len);
+            break;
+        }
+        case MsgType::PeerPresence:
+        case MsgType::TacticalPing:
+        case MsgType::PlatoonClaim:
+        case MsgType::PeerOrderFlash: {
             queue_pipe(type, data, len);
             break;
         }

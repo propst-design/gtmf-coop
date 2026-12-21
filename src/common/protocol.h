@@ -41,9 +41,13 @@ enum class MsgType : uint16_t {
     TurnCommit          = 33,  // bridge -> mod: canonical committed Turn N packet (host orders + client orders + tick params)
     TurnDone            = 34,  // mod -> bridge: turn_id, computed_dt1_hash, sim_time_ms
 
-    // Diagnostics / Desync / Chat
+    // Diagnostics / Desync / Chat / Diegetic Co-op Markers (out-of-band, non-lockstep)
     DesyncAlert         = 40,  // turn_id, host_hash, client_hash
     ChatMessage         = 41,  // player_id, utf8 text
+    PeerPresence        = 42,  // camera look-at, map_open, selected unit handles
+    TacticalPing        = 43,  // world-space tactical ping (MOVE / ENEMY / DEFEND)
+    PlatoonClaim        = 44,  // soft platoon assignment tag (0=shared, 1=host, 2=client)
+    PeerOrderFlash      = 45,  // brief highlight on units just ordered by peer
 };
 
 #pragma pack(push, 1)
@@ -112,6 +116,39 @@ struct TacImageBeginPayload {
     uint32_t total_size;
     uint32_t crc32;
     uint32_t battle_seed;
+};
+
+constexpr size_t MAX_SYNC_HANDLES = 16;
+
+struct PeerPresencePayload {
+    uint8_t  sender_role;       // 0 = Host, 1 = Client
+    uint8_t  map_open;          // 1 if 2D tactical map is active
+    uint8_t  selected_count;    // 0..MAX_SYNC_HANDLES
+    uint8_t  reserved;
+    float    cam_x, cam_y, cam_z;
+    float    eye_x, eye_y, eye_z;
+    uint32_t selected_handles[MAX_SYNC_HANDLES];
+};
+
+struct TacticalPingPayload {
+    uint8_t  sender_role;       // 0 = Host, 1 = Client
+    uint8_t  kind;              // 0 = MOVE, 1 = ENEMY, 2 = DEFEND
+    uint16_t reserved;
+    float    world_x, world_y, world_z;
+};
+
+struct PlatoonClaimPayload {
+    uint32_t platoon_handle;    // unit_handle & 0x7FFFFE00u
+    uint32_t rep_unit_handle;   // representative live unit handle in this platoon
+    uint8_t  owner;             // 0 = Shared/Clear, 1 = Host, 2 = Client
+    uint8_t  reserved[3];
+};
+
+struct PeerOrderFlashPayload {
+    uint8_t  sender_role;
+    uint8_t  count;             // 0..MAX_SYNC_HANDLES
+    uint16_t reserved;
+    uint32_t handles[MAX_SYNC_HANDLES];
 };
 #pragma pack(pop)
 

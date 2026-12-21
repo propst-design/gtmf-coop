@@ -1,5 +1,7 @@
 #pragma once
 #include <cstdint>
+#include <vector>
+#include "lockstep.h"
 
 namespace gtmf::engine {
 
@@ -42,15 +44,46 @@ namespace rva {
     constexpr uintptr_t INTERF_DO_START_BATTLE    = 0x15580; // stolen = 16 bytes
     constexpr uintptr_t INTERF_FRAME_UPDATE       = 0x545B0; // stolen = 18 bytes (guaranteed Frame-1 capture)
 
-    constexpr size_t    INTERF_OFF_CTRLTIMER      = 0x288;
-    constexpr size_t    INTERF_OFF_TACTICS        = 0x2F8;
+    constexpr size_t    INTERF_OFF_CAMERA         = 0x1F8; // i_camera*  (vt[0x28]=eye_pos, vt[0x90]=view_proj 4x4)
+    constexpr size_t    INTERF_OFF_MAPEFF         = 0x258; // i_mapeff*  (vt[0x20]=is_2d_map_open)
+    constexpr size_t    INTERF_OFF_SELECT         = 0x270; // i_select*  (vt[0xF8]=selected uint32_t handles array)
+    constexpr size_t    INTERF_OFF_CTRLTIMER      = 0x288; // i_ctrltimer*
+    constexpr size_t    INTERF_OFF_DIVISIONS      = 0x290; // i_divisions* (vt[0x58](handle) -> div_unit*)
+    constexpr size_t    INTERF_OFF_LANDBASE       = 0x2A0; // i_landbase*  (vt[0xB0](vec3*) -> ground height y)
+    constexpr size_t    INTERF_OFF_TACTICS        = 0x2F8; // i_formation* / i_tactics*
     constexpr size_t    INTERF_OFF_REPLAYING_FLAG = 0x107A;
     constexpr size_t    TACTICS_VT_ISSUE_ORDER    = 0x80;
 }
+
+struct DiegeticUnitMarker {
+    uint32_t handle = 0;
+    uint32_t platoon = 0;
+    float    x = 0.0f, y = 0.0f, z = 0.0f;
+    bool     peer_selected = false;
+    bool     peer_ordered = false;
+    uint8_t  order_sender_role = 0;
+    float    order_age_sec = 0.0f;
+    uint8_t  claim_owner = 0; // 0=none, 1=Host, 2=Client
+};
+
+struct DiegeticScene {
+    bool     valid = false;
+    bool     local_map_open = false;
+    float    view_proj[16] = {};
+    float    local_eye[3] = {};
+    float    local_look[3] = {};
+    bool     has_peer_cam = false;
+    bool     peer_map_open = false;
+    uint8_t  peer_role = 1;
+    float    peer_cam[3] = {};
+    std::vector<DiegeticUnitMarker> unit_markers;
+    std::vector<coop::ActivePing>   pings;
+};
 
 bool install_all_hooks(bool& out_is_tacgame);
 void remove_all_hooks();
 void poll_background_actions();
 void set_game_hwnd(void* hwnd);
+bool get_diegetic_scene(DiegeticScene& out);
 
 } // namespace gtmf::engine

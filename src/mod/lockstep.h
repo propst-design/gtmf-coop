@@ -7,8 +7,45 @@
 #include <mutex>
 #include <atomic>
 #include <string>
+#include <map>
 
 namespace gtmf::coop {
+
+struct ActivePing {
+    uint8_t  sender_role = 0; // 0 = Host, 1 = Client
+    uint8_t  kind = 0;        // 0 = MOVE, 1 = ENEMY, 2 = DEFEND
+    float    x = 0, y = 0, z = 0;
+    uint64_t created_ms = 0;
+};
+
+struct PeerPresenceState {
+    bool     valid = false;
+    uint8_t  sender_role = 1;
+    bool     map_open = false;
+    float    cam_x = 0, cam_y = 0, cam_z = 0;
+    float    eye_x = 0, eye_y = 0, eye_z = 0;
+    uint64_t updated_ms = 0;
+    std::vector<uint32_t> selected_handles;
+};
+
+struct OrderFlashItem {
+    uint8_t  sender_role = 0;
+    uint64_t created_ms = 0;
+    std::vector<uint32_t> handles;
+};
+
+struct PlatoonClaimInfo {
+    uint32_t platoon_handle = 0;
+    uint32_t rep_unit_handle = 0;
+    uint8_t  owner = 0; // 1 = Host, 2 = Client
+};
+
+struct DiegeticStateSnapshot {
+    PeerPresenceState                    peer_presence;
+    std::vector<ActivePing>              pings;
+    std::map<uint32_t, PlatoonClaimInfo> platoon_claims; // platoon_handle -> info
+    std::vector<OrderFlashItem>          order_flashes;
+};
 
 struct CommittedTurn {
     uint32_t turn_id = 0;
@@ -82,6 +119,13 @@ public:
     // Returns pending tacgame auto-launch request for Client in opgame (if any)
     bool consume_pending_client_tac_launch();
 
+    // Out-of-band diegetic co-op markers (never touch lockstep or DT1 RNG!)
+    void send_local_presence(const proto::PeerPresencePayload& p);
+    void emit_tactical_ping(uint8_t kind, float wx, float wy, float wz);
+    void toggle_platoon_claim(uint32_t platoon_handle, uint32_t rep_unit_handle);
+    void emit_local_order_flash(const std::vector<uint32_t>& handles);
+    DiegeticStateSnapshot get_diegetic_snapshot() const;
+
     HudSnapshot get_hud_snapshot() const;
 
 private:
@@ -107,6 +151,12 @@ private:
     uint32_t m_tac_expected_size = 0;
     uint32_t m_tac_expected_crc = 0;
     uint32_t m_diag_frames = 0;
+
+    // Out-of-band diegetic marker state (guarded by m_mtx)
+    PeerPresenceState                    m_peer_presence;
+    std::vector<ActivePing>              m_pings;
+    std::map<uint32_t, PlatoonClaimInfo> m_platoon_claims;
+    std::vector<OrderFlashItem>          m_order_flashes;
 };
 
 } // namespace gtmf::coop

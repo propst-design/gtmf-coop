@@ -176,6 +176,84 @@ HudSnapshot LockstepManager::get_hud_snapshot() const {
     return snap;
 }
 
+void LockstepManager::send_local_presence(const proto::PeerPresencePayload& p) {
+    if (!m_ipc.is_connected() || !m_lockstep_active.load()) return;
+    m_ipc.send(proto::MsgType::PeerPresence, &p, sizeof(p));
+}
+
+void LockstepManager::emit_tactical_ping(uint8_t kind, float wx, float wy, float wz) {
+    uint8_t role = m_is_host.load() ? 0 : 1;
+    uint64_t now = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_pings.push_back({role, kind, wx, wy, wz, now});
+        if (m_pings.size() > 16) m_pings.erase(m_pings.begin());
+    }
+    if (m_ipc.is_connected()) {
+        proto::TacticalPingPayload pkt{};
+        pkt.sender_role = role;
+        pkt.kind = kind;
+        pkt.world_x = wx;
+        pkt.world_y = wy;
+        pkt.world_z = wz;
+        m_ipc.send(proto::MsgType::TacticalPing, &pkt, sizeof(pkt));
+    }
+    LOG_INFO("Emitted tactical ping kind=%u at (%.1f, %.1f, %.1f)", kind, wx, wy, wz);
+}
+
+void LockstepManager::toggle_platoon_claim(uint32_t platoon_handle, uint32_t rep_unit_handle) {
+    if (!platoon_handle) return;
+    uint8_t my_owner = m_is_host.load() ? 1 : 2;
+    uint8_t new_owner = my_owner;
+    {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        auto it = m_platoon_claims.find(platoon_handle);
+        if (it != m_platoon_claims.end() && it->second.owner == my_owner) {
+            m_platoon_claims.erase(it);
+            new_owner = 0; // unclaim back to shared
+        } else {
+            m_platoon_claims[platoon_handle] = {platoon_handle, rep_unit_handle, my_owner};
+            new_owner = my_owner;
+        }
+    }
+    if (m_ipc.is_connected()) {
+        proto::PlatoonClaimPayload pkt{};
+        pkt.platoon_handle = platoon_handle;
+        pkt.rep_unit_handle = rep_unit_handle;
+        pkt.owner = new_owner;
+        m_ipc.send(proto::MsgType::PlatoonClaim, &pkt, sizeof(pkt));
+    }
+    LOG_INFO("Toggled platoon claim 0x%08X (unit=0x%08X) -> owner=%u", platoon_handle, rep_unit_handle, new_owner);
+}
+
+void LockstepManager::emit_local_order_flash(const std::vector<uint32_t>& handles) {
+    if (handles.empty() || !m_ipc.is_connected() || !m_lockstep_active.load()) return;
+    proto::PeerOrderFlashPayload pkt{};
+    pkt.sender_role = m_is_host.load() ? 0 : 1;
+    size_t n = handles.size() > proto::MAX_SYNC_HANDLES ? proto::MAX_SYNC_HANDLES : handles.size();
+    pkt.count = static_cast<uint8_t>(n);
+    for (size_t i = 0; i < n; ++i) pkt.handles[i] = handles[i];
+    m_ipc.send(proto::MsgType::PeerOrderFlash, &pkt, sizeof(pkt));
+}
+
+DiegeticStateSnapshot LockstepManager::get_diegetic_snapshot() const {
+    uint64_t now = GetTickCount64();
+    std::lock_guard<std::mutex> lk(m_mtx);
+    DiegeticStateSnapshot out;
+    out.peer_presence = m_peer_presence;
+    if (out.peer_presence.valid && (now - out.peer_presence.updated_ms) > 5000) {
+        out.peer_presence.valid = false;
+    }
+    for (const auto& pg : m_pings) {
+        if ((now - pg.created_ms) <= 8500) out.pings.push_back(pg);
+    }
+    out.platoon_claims = m_platoon_claims;
+    for (const auto& fl : m_order_flashes) {
+        if ((now - fl.created_ms) <= 4500) out.order_flashes.push_back(fl);
+    }
+    return out;
+}
+
 void LockstepManager::on_ipc_message(proto::MsgType type, const uint8_t* data, size_t len) {
     switch (type) {
     case proto::MsgType::PeerStatus: {
@@ -311,6 +389,65 @@ void LockstepManager::on_ipc_message(proto::MsgType type, const uint8_t* data, s
         if (!m_is_tacgame && !m_is_host.load()) {
             LOG_INFO("Client opgame received TacImageEnd -> signaling handoff to tacgame");
             m_pending_client_launch.store(true);
+        }
+        break;
+    }
+    case proto::MsgType::PeerPresence: {
+        if (len < sizeof(proto::PeerPresencePayload)) break;
+        const auto* pp = reinterpret_cast<const proto::PeerPresencePayload*>(data);
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_peer_presence.valid = true;
+        m_peer_presence.sender_role = pp->sender_role;
+        m_peer_presence.map_open = (pp->map_open != 0);
+        m_peer_presence.cam_x = pp->cam_x;
+        m_peer_presence.cam_y = pp->cam_y;
+        m_peer_presence.cam_z = pp->cam_z;
+        m_peer_presence.eye_x = pp->eye_x;
+        m_peer_presence.eye_y = pp->eye_y;
+        m_peer_presence.eye_z = pp->eye_z;
+        m_peer_presence.updated_ms = GetTickCount64();
+        m_peer_presence.selected_handles.clear();
+        size_t cnt = pp->selected_count > proto::MAX_SYNC_HANDLES ? proto::MAX_SYNC_HANDLES : pp->selected_count;
+        for (size_t i = 0; i < cnt; ++i) {
+            if (pp->selected_handles[i]) m_peer_presence.selected_handles.push_back(pp->selected_handles[i]);
+        }
+        break;
+    }
+    case proto::MsgType::TacticalPing: {
+        if (len < sizeof(proto::TacticalPingPayload)) break;
+        const auto* pg = reinterpret_cast<const proto::TacticalPingPayload*>(data);
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_pings.push_back({pg->sender_role, pg->kind, pg->world_x, pg->world_y, pg->world_z, GetTickCount64()});
+        if (m_pings.size() > 16) m_pings.erase(m_pings.begin());
+        LOG_INFO("Received peer tactical ping kind=%u at (%.1f, %.1f, %.1f)", pg->kind, pg->world_x, pg->world_y, pg->world_z);
+        break;
+    }
+    case proto::MsgType::PlatoonClaim: {
+        if (len < sizeof(proto::PlatoonClaimPayload)) break;
+        const auto* pc = reinterpret_cast<const proto::PlatoonClaimPayload*>(data);
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (pc->owner == 0) {
+            m_platoon_claims.erase(pc->platoon_handle);
+        } else {
+            m_platoon_claims[pc->platoon_handle] = {pc->platoon_handle, pc->rep_unit_handle, pc->owner};
+        }
+        LOG_INFO("Received peer platoon claim 0x%08X -> owner=%u", pc->platoon_handle, pc->owner);
+        break;
+    }
+    case proto::MsgType::PeerOrderFlash: {
+        if (len < sizeof(proto::PeerOrderFlashPayload)) break;
+        const auto* fl = reinterpret_cast<const proto::PeerOrderFlashPayload*>(data);
+        OrderFlashItem item;
+        item.sender_role = fl->sender_role;
+        item.created_ms = GetTickCount64();
+        size_t cnt = fl->count > proto::MAX_SYNC_HANDLES ? proto::MAX_SYNC_HANDLES : fl->count;
+        for (size_t i = 0; i < cnt; ++i) {
+            if (fl->handles[i]) item.handles.push_back(fl->handles[i]);
+        }
+        if (!item.handles.empty()) {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            m_order_flashes.push_back(std::move(item));
+            if (m_order_flashes.size() > 12) m_order_flashes.erase(m_order_flashes.begin());
         }
         break;
     }

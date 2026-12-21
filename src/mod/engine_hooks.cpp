@@ -5,9 +5,13 @@
 #include <windows.h>
 #include <intrin.h>
 #include <cstring>
+#include <cmath>
 #include <atomic>
 #include <string>
 #include <thread>
+#include <mutex>
+#include <map>
+#include <set>
 
 namespace gtmf::engine {
 
@@ -203,6 +207,426 @@ std::atomic<bool> g_ct_vt_hooked{false};
 std::atomic<bool> g_tac_vt_hooked{false};
 std::atomic<uint32_t> g_sim_time_ms{0};
 std::atomic<uint16_t> g_last_ui_speed{100};
+
+// Out-of-band diegetic co-op scene (populated on main thread in Detour_InterfUpdate, read by overlay)
+std::mutex     g_diegetic_mtx;
+DiegeticScene  g_diegetic_scene;
+uint64_t       g_last_presence_send_ms = 0;
+bool           g_alt_lmb_prev = false;
+bool           g_alt_rmb_prev = false;
+bool           g_alt_mid_prev = false;
+bool           g_alt_t_prev   = false;
+bool           g_diag_logged_cam = false;
+
+// SEH-guarded plain-C engine readers (zero C++ unwind objects inside __try!)
+static bool seh_read_camera_and_map(void* intereff, float out_vp[16], float out_eye[3], bool* out_map_open) {
+    __try {
+        auto base = reinterpret_cast<uintptr_t>(intereff);
+        void* cam = *reinterpret_cast<void**>(base + rva::INTERF_OFF_CAMERA);
+        if (!cam) return false;
+        auto cam_vt = *reinterpret_cast<void***>(cam);
+        using GetVec_t = const float*(__fastcall*)(void*);
+        auto get_eye = reinterpret_cast<GetVec_t>(cam_vt[0x28 / 8]);
+        auto get_vp  = reinterpret_cast<GetVec_t>(cam_vt[0x90 / 8]);
+        const float* eye = get_eye(cam);
+        const float* vp  = get_vp(cam);
+        if (!eye || !vp) return false;
+        memcpy(out_eye, eye, 3 * sizeof(float));
+        memcpy(out_vp, vp, 16 * sizeof(float));
+
+        *out_map_open = false;
+        void* mapeff = *reinterpret_cast<void**>(base + rva::INTERF_OFF_MAPEFF);
+        if (mapeff) {
+            auto map_vt = *reinterpret_cast<void***>(mapeff);
+            using IsMap_t = uint8_t(__fastcall*)(void*);
+            auto is_map = reinterpret_cast<IsMap_t>(map_vt[0x20 / 8]);
+            *out_map_open = (is_map(mapeff) != 0);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool seh_get_ground_height(void* intereff, float wx, float wz, float* out_y) {
+    __try {
+        void* land = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(intereff) + rva::INTERF_OFF_LANDBASE);
+        if (!land) return false;
+        auto vt = *reinterpret_cast<void***>(land);
+        using GetH_t = float(__fastcall*)(void*, const float*);
+        auto get_h = reinterpret_cast<GetH_t>(vt[0xB0 / 8]);
+        float pt[4] = {wx, 0.0f, wz, 0.0f};
+        *out_y = get_h(land, pt);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static uint32_t seh_read_selected_obj_ids(void* intereff, uint32_t* out_ids, uint32_t max_count) {
+    __try {
+        void* sel = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(intereff) + rva::INTERF_OFF_SELECT);
+        if (!sel) return 0;
+        auto vt = *reinterpret_cast<void***>(sel);
+        using GetArr_t = void*(__fastcall*)(void*);
+        uint32_t out_n = 0;
+
+        // 1. i_select->vt[0x100]() -> UnitPtrArray* of i_object*
+        auto get_units = reinterpret_cast<GetArr_t>(vt[0x100 / 8]);
+        void* arr = get_units(sel);
+        if (arr) {
+            void* const* ptrs = *reinterpret_cast<void* const* const*>(arr);
+            uint32_t cnt = *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(arr) + 0x0C);
+            if (ptrs && cnt > 0 && cnt < 4096) {
+                for (uint32_t i = 0; i < cnt && out_n < max_count; ++i) {
+                    void* obj = ptrs[i];
+                    if (!obj) continue;
+                    uint32_t oid = *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(obj) + 0x70);
+                    if (oid) out_ids[out_n++] = oid;
+                }
+            }
+        }
+        // 2. Fallback: i_select->vt[0xF8]() -> HandleArray* of uint32_t division handles -> div_unit -> phys_obj
+        if (out_n == 0) {
+            auto get_handles = reinterpret_cast<GetArr_t>(vt[0xF8 / 8]);
+            void* harr = get_handles(sel);
+            void* divs = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(intereff) + rva::INTERF_OFF_DIVISIONS);
+            if (harr && divs) {
+                const uint32_t* hptr = *reinterpret_cast<const uint32_t* const*>(harr);
+                uint32_t hcnt = *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(harr) + 0x0C);
+                if (hptr && hcnt > 0 && hcnt < 4096) {
+                    auto div_vt = *reinterpret_cast<void***>(divs);
+                    using GetDivUnit_t = void*(__fastcall*)(void*, uint32_t);
+                    auto get_du = reinterpret_cast<GetDivUnit_t>(div_vt[0x58 / 8]);
+                    for (uint32_t i = 0; i < hcnt && out_n < max_count; ++i) {
+                        void* du = get_du(divs, hptr[i]);
+                        if (!du) continue;
+                        auto du_addr = reinterpret_cast<uintptr_t>(du);
+                        void* phys = *reinterpret_cast<void**>(du_addr + 0x40);
+                        if (!phys) phys = *reinterpret_cast<void**>(du_addr + 0x3B0);
+                        if (!phys) continue;
+                        uint32_t oid = *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(phys) + 0x70);
+                        if (oid) out_ids[out_n++] = oid;
+                    }
+                }
+            }
+        }
+        // 3. Fallback: primary selected object via i_select->vt[0x48]()
+        if (out_n == 0) {
+            auto get_one = reinterpret_cast<GetArr_t>(vt[0x48 / 8]);
+            void* obj = get_one(sel);
+            if (obj) {
+                uint32_t oid = *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(obj) + 0x70);
+                if (oid) out_ids[out_n++] = oid;
+            }
+        }
+        return out_n;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static uint32_t seh_read_unit_ptr_array_ids(void* units_arr, uint32_t* out_ids, uint32_t max_count) {
+    __try {
+        if (!units_arr) return 0;
+        void* const* ptrs = *reinterpret_cast<void* const* const*>(units_arr);
+        uint32_t cnt = *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(units_arr) + 0x0C);
+        if (!ptrs || cnt == 0 || cnt > 4096) return 0;
+        uint32_t out_n = 0;
+        for (uint32_t i = 0; i < cnt && out_n < max_count; ++i) {
+            void* obj = ptrs[i];
+            if (!obj) continue;
+            uint32_t oid = *reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(obj) + 0x70);
+            if (oid) out_ids[out_n++] = oid;
+        }
+        return out_n;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static bool seh_resolve_obj_pos(void* intereff, uint32_t obj_id, float out_pos[3]) {
+    __try {
+        if (!obj_id) return false;
+        void* objman = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(intereff) + 0x60);
+        if (!objman) objman = g_objman;
+        if (!objman) return false;
+        auto om_vt = *reinterpret_cast<void***>(objman);
+        // i_objman->vt[0x178](uint32_t obj_id) -> i_object* (verified in ReplayEvent 0x14C9F)
+        using FindObj_t = void*(__fastcall*)(void*, uint32_t);
+        auto find_obj = reinterpret_cast<FindObj_t>(om_vt[0x178 / 8]);
+        void* obj = find_obj(objman, obj_id);
+        if (!obj) return false;
+        auto ovt = *reinterpret_cast<void***>(obj);
+        // i_object->vt[0x58]() -> const float* world_pos (x, y, z, w)
+        using GetPos_t = const float*(__fastcall*)(void*);
+        auto get_pos = reinterpret_cast<GetPos_t>(ovt[0x58 / 8]);
+        const float* p = get_pos(obj);
+        if (!p) return false;
+        if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) return false;
+        // Sanity reject (0,0,0) unplaced/dead objects
+        if (fabsf(p[0]) < 0.01f && fabsf(p[1]) < 0.01f && fabsf(p[2]) < 0.01f) return false;
+        out_pos[0] = p[0];
+        out_pos[1] = p[1];
+        out_pos[2] = p[2];
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool invert_mat4(const float m[16], float invOut[16]) {
+    float inv[16];
+    inv[0]  =  m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
+    inv[4]  = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
+    inv[8]  =  m[4]*m[9]*m[15]  - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
+    inv[12] = -m[4]*m[9]*m[14]  + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
+
+    inv[1]  = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
+    inv[5]  =  m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
+    inv[9]  = -m[0]*m[9]*m[15]  + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
+    inv[13] =  m[0]*m[9]*m[14]  - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
+
+    inv[2]  =  m[1]*m[6]*m[15]  - m[1]*m[7]*m[14]  - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7]  - m[13]*m[3]*m[6];
+    inv[6]  = -m[0]*m[6]*m[15]  + m[0]*m[7]*m[14]  + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7]  + m[12]*m[3]*m[6];
+    inv[10] =  m[0]*m[5]*m[15]  - m[0]*m[7]*m[13]  - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7]  - m[12]*m[3]*m[5];
+    inv[14] = -m[0]*m[5]*m[14]  + m[0]*m[6]*m[13]  + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6]  + m[12]*m[2]*m[5];
+
+    inv[3]  = -m[1]*m[6]*m[11]  + m[1]*m[7]*m[10]  + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7]   + m[9]*m[3]*m[6];
+    inv[7]  =  m[0]*m[6]*m[11]  - m[0]*m[7]*m[10]  - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7]   - m[8]*m[3]*m[6];
+    inv[11] = -m[0]*m[5]*m[11]  + m[0]*m[7]*m[9]   + m[4]*m[1]*m[11] - m[4]*m[3]*m[9]  - m[8]*m[1]*m[7]   + m[8]*m[3]*m[5];
+    inv[15] =  m[0]*m[5]*m[10]  - m[0]*m[6]*m[9]   - m[4]*m[1]*m[10] + m[4]*m[2]*m[9]  + m[8]*m[1]*m[6]   - m[8]*m[2]*m[5];
+
+    float det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
+    if (fabsf(det) < 1e-12f) return false;
+    float inv_det = 1.0f / det;
+    for (int i = 0; i < 16; ++i) invOut[i] = inv[i] * inv_det;
+    return true;
+}
+
+static bool raycast_ndc_to_terrain(void* intereff, const float vp[16], const float inv_vp[16],
+                                   const float eye[3], float ndc_x, float ndc_y, float out_hit[3]) {
+    auto unproj = [&](float nz, float p[3]) -> bool {
+        float x = ndc_x*inv_vp[0] + ndc_y*inv_vp[4] + nz*inv_vp[8]  + inv_vp[12];
+        float y = ndc_x*inv_vp[1] + ndc_y*inv_vp[5] + nz*inv_vp[9]  + inv_vp[13];
+        float z = ndc_x*inv_vp[2] + ndc_y*inv_vp[6] + nz*inv_vp[10] + inv_vp[14];
+        float w = ndc_x*inv_vp[3] + ndc_y*inv_vp[7] + nz*inv_vp[11] + inv_vp[15];
+        if (fabsf(w) < 1e-8f) return false;
+        p[0] = x / w; p[1] = y / w; p[2] = z / w;
+        return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]);
+    };
+    float pa[3], pb[3];
+    if (!unproj(0.05f, pa) || !unproj(0.95f, pb)) return false;
+
+    // Auto-detect Standard-Z vs Reversed-Z AND Perspective vs Orthographic 2D Map:
+    // In perspective, view-space depth cw increases along the forward viewing ray;
+    // in top-down orthographic map, the near plane is higher (larger y) than the far plane!
+    auto clip_w = [&](const float p[3]) -> float {
+        return p[0]*vp[3] + p[1]*vp[7] + p[2]*vp[11] + vp[15];
+    };
+    float cwa = clip_w(pa), cwb = clip_w(pb);
+    bool swap_ab = false;
+    if (fabsf(cwb - cwa) > 1e-3f) {
+        if (cwb < cwa) swap_ab = true;
+    } else {
+        if (pa[1] < pb[1]) swap_ab = true;
+    }
+    const float* p0 = swap_ab ? pb : pa;
+    const float* p1 = swap_ab ? pa : pb;
+
+    float dx = p1[0] - p0[0], dy = p1[1] - p0[1], dz = p1[2] - p0[2];
+    float len = sqrtf(dx*dx + dy*dy + dz*dz);
+    if (len < 1e-4f) return false;
+    dx /= len; dy /= len; dz /= len;
+
+    // For perspective cameras, starting directly from eye avoids any near-plane precision loss
+    float orig[3] = {p0[0], p0[1], p0[2]};
+    if (fabsf(cwb - cwa) > 1e-3f) {
+        orig[0] = eye[0]; orig[1] = eye[1]; orig[2] = eye[2];
+    }
+
+    // Adaptive raymarch against i_landbase terrain height (exact in both 3D camera & 2D top-down map!)
+    float prev_t = 0.0f;
+    float prev_diff = 1.0f;
+    float t = 1.0f;
+    for (int i = 0; i < 96 && t <= 8000.0f; ++i) {
+        float wx = orig[0] + dx * t;
+        float wy = orig[1] + dy * t;
+        float wz = orig[2] + dz * t;
+        float gy = 0.0f;
+        if (!seh_get_ground_height(intereff, wx, wz, &gy)) return false;
+        float diff = wy - gy;
+        if (i > 0 && diff <= 0.0f && prev_diff >= 0.0f) {
+            float lo = prev_t, hi = t;
+            for (int b = 0; b < 12; ++b) {
+                float mid = 0.5f * (lo + hi);
+                float mx = orig[0] + dx * mid;
+                float my = orig[1] + dy * mid;
+                float mz = orig[2] + dz * mid;
+                float mgy = gy;
+                seh_get_ground_height(intereff, mx, mz, &mgy);
+                if (my - mgy > 0.0f) lo = mid; else hi = mid;
+            }
+            float ht = 0.5f * (lo + hi);
+            out_hit[0] = orig[0] + dx * ht;
+            out_hit[2] = orig[2] + dz * ht;
+            float final_gy = orig[1] + dy * ht;
+            seh_get_ground_height(intereff, out_hit[0], out_hit[2], &final_gy);
+            out_hit[1] = final_gy;
+            return true;
+        }
+        prev_t = t;
+        prev_diff = diff;
+        t += (t < 100.0f) ? 8.0f : (t < 600.0f ? 25.0f : 90.0f);
+    }
+    // Fallback if camera looks above horizon: project 400m ahead onto terrain
+    out_hit[0] = orig[0] + dx * 400.0f;
+    out_hit[2] = orig[2] + dz * 400.0f;
+    float gy = orig[1];
+    seh_get_ground_height(intereff, out_hit[0], out_hit[2], &gy);
+    out_hit[1] = gy;
+    return true;
+}
+
+static void update_diegetic_coop_scene(void* intereff, HWND hwnd) {
+    auto& ls = coop::LockstepManager::instance();
+    if (!ls.is_lockstep_active()) return;
+
+    float vp[16] = {}, eye[3] = {};
+    bool map_open = false;
+    if (!seh_read_camera_and_map(intereff, vp, eye, &map_open)) return;
+
+    float inv_vp[16] = {};
+    bool has_inv = invert_mat4(vp, inv_vp);
+    float look[3] = {eye[0], eye[1], eye[2]};
+    if (has_inv) {
+        raycast_ndc_to_terrain(intereff, vp, inv_vp, eye, 0.0f, 0.0f, look);
+    }
+
+    uint32_t sel_handles[proto::MAX_SYNC_HANDLES] = {};
+    uint32_t sel_count = seh_read_selected_obj_ids(intereff, sel_handles, proto::MAX_SYNC_HANDLES);
+
+    if (!g_diag_logged_cam) {
+        g_diag_logged_cam = true;
+        float upos[3] = {};
+        bool uok = (sel_count > 0) && seh_resolve_obj_pos(intereff, sel_handles[0], upos);
+        LOG_INFO("Diegetic camera online: eye=(%.1f,%.1f,%.1f) look=(%.1f,%.1f,%.1f) map=%d sel=%u id0=0x%08X pos_ok=%d (%.1f,%.1f,%.1f)",
+                 eye[0], eye[1], eye[2], look[0], look[1], look[2], map_open ? 1 : 0,
+                 sel_count, sel_count ? sel_handles[0] : 0u, uok ? 1 : 0, upos[0], upos[1], upos[2]);
+    }
+
+    // Poll diegetic ping & platoon-claim hotkeys ONLY when this game window is focused!
+    if (hwnd && GetForegroundWindow() == hwnd) {
+        bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+        bool lmb = alt && ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+        bool rmb = alt && ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+        bool mid = alt && (((GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0) || ((GetAsyncKeyState('E') & 0x8000) != 0));
+        bool key_t = alt && ((GetAsyncKeyState('T') & 0x8000) != 0);
+
+        auto try_cursor_ping = [&](uint8_t kind) {
+            if (!has_inv) return;
+            POINT pt{};
+            RECT rc{};
+            if (!GetCursorPos(&pt) || !ScreenToClient(hwnd, &pt) || !GetClientRect(hwnd, &rc)) return;
+            int w = rc.right - rc.left;
+            int h = rc.bottom - rc.top;
+            if (w < 64 || h < 64) return;
+            if (pt.x < 0 || pt.y < 0 || pt.x > w || pt.y > h) return;
+            float ndc_x = (static_cast<float>(pt.x) / static_cast<float>(w)) * 2.0f - 1.0f;
+            float ndc_y = 1.0f - (static_cast<float>(pt.y) / static_cast<float>(h)) * 2.0f;
+            float hit[3] = {};
+            if (raycast_ndc_to_terrain(intereff, vp, inv_vp, eye, ndc_x, ndc_y, hit)) {
+                ls.emit_tactical_ping(kind, hit[0], hit[1], hit[2]);
+            }
+        };
+
+        if (lmb && !g_alt_lmb_prev) try_cursor_ping(0); // MOVE / LOOK
+        if (rmb && !g_alt_rmb_prev) try_cursor_ping(1); // ENEMY / ALERT
+        if (mid && !g_alt_mid_prev) try_cursor_ping(2); // DEFEND / SUPPORT
+        if (key_t && !g_alt_t_prev && sel_count > 0) {
+            ls.toggle_platoon_claim(sel_handles[0], sel_handles[0]);
+        }
+        g_alt_lmb_prev = lmb;
+        g_alt_rmb_prev = rmb;
+        g_alt_mid_prev = mid;
+        g_alt_t_prev   = key_t;
+    } else {
+        g_alt_lmb_prev = g_alt_rmb_prev = g_alt_mid_prev = g_alt_t_prev = false;
+    }
+
+    // Broadcast local presence (camera look-at + selected handles) at ~12 Hz out-of-band
+    uint64_t now = GetTickCount64();
+    if (now - g_last_presence_send_ms >= 80) {
+        g_last_presence_send_ms = now;
+        proto::PeerPresencePayload pp{};
+        pp.sender_role = ls.is_host() ? 0 : 1;
+        pp.map_open = map_open ? 1 : 0;
+        pp.selected_count = static_cast<uint8_t>(sel_count);
+        pp.cam_x = look[0]; pp.cam_y = look[1]; pp.cam_z = look[2];
+        pp.eye_x = eye[0];  pp.eye_y = eye[1];  pp.eye_z = eye[2];
+        for (uint32_t i = 0; i < sel_count; ++i) pp.selected_handles[i] = sel_handles[i];
+        ls.send_local_presence(pp);
+    }
+
+    // Build complete resolved world-space scene for D3D11 overlay (safe POD snapshot)
+    auto ds = ls.get_diegetic_snapshot();
+    DiegeticScene scene;
+    scene.valid = true;
+    scene.local_map_open = map_open;
+    memcpy(scene.view_proj, vp, sizeof(vp));
+    memcpy(scene.local_eye, eye, sizeof(eye));
+    memcpy(scene.local_look, look, sizeof(look));
+    scene.has_peer_cam = ds.peer_presence.valid;
+    scene.peer_map_open = ds.peer_presence.map_open;
+    scene.peer_role = ds.peer_presence.sender_role;
+    scene.peer_cam[0] = ds.peer_presence.cam_x;
+    scene.peer_cam[1] = ds.peer_presence.cam_y;
+    scene.peer_cam[2] = ds.peer_presence.cam_z;
+    scene.pings = std::move(ds.pings);
+
+    // Merge peer-selected units, recently peer-ordered units, and claimed platoon leaders
+    std::map<uint32_t, DiegeticUnitMarker> by_handle;
+    for (uint32_t h : ds.peer_presence.selected_handles) {
+        auto& m = by_handle[h];
+        m.handle = h;
+        m.platoon = h;
+        m.peer_selected = true;
+    }
+    for (const auto& fl : ds.order_flashes) {
+        float age = static_cast<float>(now - fl.created_ms) / 1000.0f;
+        for (uint32_t h : fl.handles) {
+            auto& m = by_handle[h];
+            m.handle = h;
+            m.platoon = h;
+            if (!m.peer_ordered || age < m.order_age_sec) {
+                m.peer_ordered = true;
+                m.order_sender_role = fl.sender_role;
+                m.order_age_sec = age;
+            }
+        }
+    }
+    for (const auto& kv : ds.platoon_claims) {
+        uint32_t rep = kv.second.rep_unit_handle;
+        if (!rep) continue;
+        auto& m = by_handle[rep];
+        m.handle = rep;
+        m.platoon = kv.first;
+        m.claim_owner = kv.second.owner;
+    }
+
+    for (auto& kv : by_handle) {
+        float pos[3] = {};
+        if (seh_resolve_obj_pos(intereff, kv.first, pos)) {
+            kv.second.x = pos[0];
+            kv.second.y = pos[1];
+            kv.second.z = pos[2];
+            scene.unit_markers.push_back(kv.second);
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(g_diegetic_mtx);
+    g_diegetic_scene = std::move(scene);
+}
 
 // IAT hook for base_shell!CreateProcessA (to sync tacgame_image.cfgpack on opgame -> tacgame)
 using CreateProcessA_t = BOOL(WINAPI*)(LPCSTR, LPSTR, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES,
@@ -1015,6 +1439,14 @@ int __fastcall Detour_IssueOrder(void* intereff, uint8_t play_snd, void* ord, vo
 
     uint8_t replaying = *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(intereff) + rva::INTERF_OFF_REPLAYING_FLAG);
     if (coop::LockstepManager::instance().is_lockstep_active() && !replaying && !tl_in_lockstep_tick) {
+        // Emit brief out-of-band order flash for partner HUD over exact ordered units!
+        uint32_t sh[proto::MAX_SYNC_HANDLES] = {};
+        uint32_t sc = seh_read_unit_ptr_array_ids(units, sh, proto::MAX_SYNC_HANDLES);
+        if (sc == 0) sc = seh_read_selected_obj_ids(intereff, sh, proto::MAX_SYNC_HANDLES);
+        if (sc > 0) {
+            LOG_INFO("Emitting peer order flash for %u units (id0=0x%08X)", sc, sh[0]);
+            coop::LockstepManager::instance().emit_local_order_flash(std::vector<uint32_t>(sh, sh + sc));
+        }
         // Serialize via game's own DT3 serializer (0x14520 -> record_event hook -> Bridge) and defer execution!
         auto ser_fn = reinterpret_cast<SerializeOrder_t>(g_adv_interf + rva::INTERF_SERIALIZE_ORDER);
         tl_capturing_order = true;
@@ -1036,6 +1468,11 @@ void __fastcall Detour_IssueBgOrder(void* intereff) {
     auto orig = reinterpret_cast<IssueBgOrder_t>(g_hk_issue_bg_order.trampoline);
     uint8_t replaying = *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(intereff) + rva::INTERF_OFF_REPLAYING_FLAG);
     if (coop::LockstepManager::instance().is_lockstep_active() && !replaying && !tl_in_lockstep_tick) {
+        uint32_t sh[proto::MAX_SYNC_HANDLES] = {};
+        uint32_t sc = seh_read_selected_obj_ids(intereff, sh, proto::MAX_SYNC_HANDLES);
+        if (sc > 0) {
+            coop::LockstepManager::instance().emit_local_order_flash(std::vector<uint32_t>(sh, sh + sc));
+        }
         tl_bg_capture_mode = true;
         orig(intereff);
         tl_bg_capture_mode = false;
@@ -1130,6 +1567,8 @@ void __fastcall Detour_InterfUpdate(void* intereff, float dt) {
     if (mask_dig && saved_dig) {
         *dig_active = saved_dig;
     }
+    // Sample live camera, tactical map, selected/claimed units, and ping hotkeys on the main thread
+    update_diegetic_coop_scene(intereff, g_game_hwnd.load());
 }
 
 uint8_t __fastcall Detour_DoEndPlacement(void* intereff) {
@@ -1388,6 +1827,13 @@ void remove_all_hooks() {
 
 void set_game_hwnd(void* hwnd) {
     g_game_hwnd.store(static_cast<HWND>(hwnd));
+}
+
+bool get_diegetic_scene(DiegeticScene& out) {
+    std::lock_guard<std::mutex> lk(g_diegetic_mtx);
+    if (!g_diegetic_scene.valid) return false;
+    out = g_diegetic_scene;
+    return true;
 }
 
 void poll_background_actions() {

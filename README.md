@@ -38,8 +38,12 @@ Both players must have the **same game version and DLC/mods** and copy `dinput8.
 | **`F9`** | Show / Hide the Co-op HUD overlay (hidden automatically in offline Single-Player). |
 | **`F10`** | Toggle **Co-op Pause** (native game Pause / `Enter` / `F11` also syncs automatically). |
 | **`Ctrl + F10`** | Cycle **Co-op Game Speed** (`0.5x` / `1.0x` / `2.0x`). Native `+`/`-` speed controls also sync. |
+| **`Alt + Left Click`** | Drop a **MOVE / LOOK** tactical ping (cyan) visible in both 3D view & 2D tactical map (`M`), with off-screen directional arrow. |
+| **`Alt + Right Click`** | Drop an **ENEMY / ALERT** tactical ping (red-amber) visible on both screens. |
+| **`Alt + Middle Click` / `Alt + E`** | Drop a **DEFEND / SUPPORT** tactical ping (emerald) visible on both screens. |
+| **`Alt + T`** | Toggle soft **Platoon Claim** badge (`[H] HOST` / `[C] CLIENT`) on your currently selected platoon(s). |
 
-Both players share command of the same side vs. AI and have completely independent cameras, 2D tactical map (`M`) views, and unit selection.
+Both players share command of the same side vs. AI, have completely independent cameras and 2D tactical map (`M`) views, and automatically see diegetic markers for each other's camera reticle, selected units, recent orders, claimed platoons, and tactical pings.
 
 ---
 
