@@ -6,7 +6,7 @@
 namespace gtmf::proto {
 
 constexpr uint32_t MAGIC = 0x47544D50; // "GTMP"
-constexpr uint16_t PROTOCOL_VERSION = 3;
+constexpr uint16_t PROTOCOL_VERSION = 4;
 constexpr uint16_t DEFAULT_PORT = 27055;
 
 // Lockstep defaults: 50 ms sim step (20 Hz), 4-turn input delay (200 ms, WAN-ready)
@@ -76,6 +76,20 @@ inline constexpr const char* kSimOptNames[SIM_OPT_COUNT] = {
     "chas_qual",
     "blood",
 };
+inline constexpr const char* kSimOptBlocks[SIM_OPT_COUNT] = {
+    "i_aicolonel:aicolonel",
+    "i_aicolonel:aicolonel",
+    "i_aicolonel:aicolonel",
+    "i_env:env",
+    "i_divisions:divisions",
+    "i_divisions:divisions",
+    "i_fireman:fireman",
+    "i_env:env",
+    "i_pileff:pileff",
+    "i_sre_resolver:sre_resolver",
+};
+
+constexpr uint32_t HELLO_FLAG_SESSION_ABORTED = 1u << 0;
 
 struct SimOptsPayload {
     uint32_t valid_mask;              // bit i = 1 if kSimOptNames[i] was found in user_opts.cfgpack

@@ -5,6 +5,7 @@
 #include <tlhelp32.h>
 
 #include "../common/protocol.h"
+#include "../common/azcf_opts.h"
 #include "../common/log.h"
 
 #include <cstdio>
@@ -78,6 +79,7 @@ public:
     std::atomic<bool> peer_battle_loaded{false};
     std::atomic<uint32_t> rtt_ms{0};
     std::atomic<uint8_t>  warn_flags{0};
+    std::atomic<uint64_t> last_peer_rx_ms{0};
     uint32_t local_paths_crc = 0;
     std::string local_user_opts_path;
     std::string client_patched_opts_path;
@@ -122,24 +124,7 @@ public:
         f.seekg(0);
         std::vector<uint8_t> buf(sz);
         f.read(reinterpret_cast<char*>(buf.data()), sz);
-        if (memcmp(buf.data(), "AZCF", 4) != 0) return out;
-
-        for (size_t pos = 0x20; pos + 36 <= sz; pos += 0x20) {
-            const char* nm = reinterpret_cast<const char*>(buf.data() + pos);
-            if (nm[0] < 'a' || nm[0] > 'z') continue;
-            size_t nlen = strnlen(nm, 32);
-            if (nlen < 3 || nlen >= 32) continue;
-            for (size_t k = 0; k < SIM_OPT_COUNT; ++k) {
-                if (strcmp(nm, kSimOptNames[k]) == 0) {
-                    uint32_t v = 0;
-                    memcpy(&v, buf.data() + pos + 32, 4);
-                    out.valid_mask |= (1u << k);
-                    out.values[k] = v;
-                    break;
-                }
-            }
-        }
-        return out;
+        return gtmf::azcf::read_sim_opts_from_buffer(buf.data(), buf.size());
     }
 
     static bool write_patched_user_opts(const std::string& src_path, const std::string& dst_path,
@@ -155,31 +140,11 @@ public:
         f.read(reinterpret_cast<char*>(buf.data()), sz);
         if (memcmp(buf.data(), "AZCF", 4) != 0) return false;
 
-        uint32_t found_mask = 0;
-        for (size_t pos = 0x20; pos + 36 <= sz; pos += 0x20) {
-            const char* nm = reinterpret_cast<const char*>(buf.data() + pos);
-            if (nm[0] < 'a' || nm[0] > 'z') continue;
-            size_t nlen = strnlen(nm, 32);
-            if (nlen < 3 || nlen >= 32) continue;
-            for (size_t k = 0; k < SIM_OPT_COUNT; ++k) {
-                if ((host_opts.valid_mask & (1u << k)) == 0) continue;
-                if (strcmp(nm, kSimOptNames[k]) == 0) {
-                    found_mask |= (1u << k);
-                    uint32_t cur_v = 0;
-                    memcpy(&cur_v, buf.data() + pos + 32, 4);
-                    if (cur_v != host_opts.values[k]) {
-                        memcpy(buf.data() + pos + 32, &host_opts.values[k], 4);
-                        out_patched++;
-                    }
-                    break;
-                }
-            }
-        }
-        for (size_t k = 0; k < SIM_OPT_COUNT; ++k) {
-            if ((host_opts.valid_mask & (1u << k)) && !(found_mask & (1u << k))) {
-                out_missing++;
-            }
-        }
+        int found = 0;
+        out_patched = gtmf::azcf::patch_sim_opts_in_buffer(
+            buf.data(), buf.size(), &host_opts, &found, &out_missing, nullptr, nullptr);
+        if (found == 0 && host_opts.valid_mask != 0) return false;
+
         CreateDirectoryA("gtmf_coop", nullptr);
         std::string tmp = dst_path + ".tmp";
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
@@ -613,6 +578,25 @@ public:
         auto last_ping = std::chrono::steady_clock::now();
         while (running.load()) {
             auto now = std::chrono::steady_clock::now();
+            if (peer_connected.load()) {
+                uint64_t now_tick = GetTickCount64();
+                uint64_t last_rx = last_peer_rx_ms.load();
+                uint64_t timeout_ms = local_in_tac.load() ? 8000ULL : 15000ULL;
+                if (last_rx > 0 && now_tick > last_rx && (now_tick - last_rx) >= timeout_ms) {
+                    SOCKET dead = INVALID_SOCKET;
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        dead = peer_sock;
+                    }
+                    if (dead != INVALID_SOCKET) {
+                        LOG_WARN("Peer liveness timeout (%llu ms without packets) -> closing stalled TCP session",
+                                 static_cast<unsigned long long>(now_tick - last_rx));
+                        shutdown(dead, SD_BOTH);
+                        closesocket(dead);
+                        last_peer_rx_ms.store(now_tick);
+                    }
+                }
+            }
             if (peer_connected.load() &&
                 std::chrono::duration_cast<std::chrono::milliseconds>(now - last_ping).count() >= 1000) {
                 last_ping = now;
@@ -909,6 +893,11 @@ public:
                         }
                     }
                 }
+                if (len >= HELLO_PAYLOAD_V2_SIZE && (h->reserved & HELLO_FLAG_SESSION_ABORTED) != 0 && local_in_tac.load()) {
+                    battle_session_aborted = true;
+                    lockstep_running = false;
+                    LOG_WARN("Peer reported previous battle aborted by disconnect -> marking local session aborted cleanly");
+                }
                 if (battle_session_aborted) {
                     wf |= WARN_PEER_DROPPED_MID_BATTLE;
                 }
@@ -1115,14 +1104,19 @@ public:
     void run_peer_session(SOCKET s) {
         BOOL nodelay = TRUE;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+        BOOL keepalive = TRUE;
+        setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepalive), sizeof(keepalive));
+        uint32_t hello_flags = 0;
         {
             std::lock_guard<std::mutex> lk(mtx);
             peer_sock = s;
+            if (battle_session_aborted) hello_flags |= HELLO_FLAG_SESSION_ABORTED;
         }
 
+        last_peer_rx_ms.store(GetTickCount64());
         peer_connected.store(true);
         peer_hello_received.store(false);
-        warn_flags.store(0);
+        warn_flags.store((hello_flags & HELLO_FLAG_SESSION_ABORTED) ? WARN_PEER_DROPPED_MID_BATTLE : 0);
         printf("[NET] Peer TCP connected!\n");
         LOG_INFO("Peer TCP connected");
 
@@ -1134,6 +1128,7 @@ public:
         hp.step_ms = step_ms;
         hp.input_delay = input_delay;
         hp.paths_crc32 = local_paths_crc;
+        hp.reserved = hello_flags;
         // Refresh local user_opts right before handshake so recent Options edits are picked up!
         local_user_opts_path = resolve_user_opts_path();
         local_sim_opts = read_sim_opts_from_cfgpack(local_user_opts_path);
@@ -1178,9 +1173,11 @@ public:
         while (running.load() && session_alive.load()) {
             PacketHeader hdr{};
             if (!sock_recv_all(s, &hdr, sizeof(hdr))) break;
+            last_peer_rx_ms.store(GetTickCount64());
             if (hdr.magic != MAGIC || hdr.payload_size > 16 * 1024 * 1024) break;
             std::vector<uint8_t> body(hdr.payload_size);
             if (hdr.payload_size > 0 && !sock_recv_all(s, body.data(), body.size())) break;
+            last_peer_rx_ms.store(GetTickCount64());
             handle_peer_msg(static_cast<MsgType>(hdr.type), body.data(), body.size());
         }
 

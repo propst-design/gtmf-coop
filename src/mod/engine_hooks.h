@@ -14,8 +14,13 @@ namespace rva {
     // base_main.codelib
     constexpr uintptr_t MAIN_GET_TRACK_STATE      = 0x08470; // TrackState* ()
     constexpr uintptr_t MAIN_CTRLTIMER_TICK       = 0x093B0; // stolen = 14 bytes
+    constexpr uintptr_t MAIN_ENV_GET_BLOOD        = 0x0D6B0; // uint8_t (i_env*) -> [env+0x163F]
+    constexpr uintptr_t MAIN_ENV_GET_POP_TURRET   = 0x0D6C0; // uint8_t (i_env*) -> [env+0x1640]
     constexpr uintptr_t MAIN_READ_TRACK_FRAME     = 0x1ABF0; // stolen = 16 bytes (DT3 outer frame_dt pump!)
     constexpr uintptr_t MAIN_CTRLTIMER_VTABLE     = 0x3BA48;
+    constexpr uintptr_t MAIN_ENV_VTABLE           = 0x3C5B8; // i_env vtable (+0x20=get_blood, +0x28=get_pop_turret)
+    constexpr size_t    ENV_VT_GET_BLOOD          = 0x20;
+    constexpr size_t    ENV_VT_GET_POP_TURRET     = 0x28;
     constexpr size_t    CTRLTIMER_VT_SET_SPEED    = 0x18;
     constexpr size_t    CTRLTIMER_VT_SET_PAUSED   = 0x28;
     constexpr size_t    CTRLTIMER_VT_GET_MODE     = 0x40;

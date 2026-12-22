@@ -2,6 +2,7 @@
 #include "lockstep.h"
 #include "overlay.h"
 #include "plugin_host.h"
+#include "../common/azcf_opts.h"
 #include "../common/hook.h"
 #include "../common/log.h"
 #include <windows.h>
@@ -326,9 +327,11 @@ static std::string resolve_active_user_opts_relpath() {
     return "users\\profiles\\cloud\\user_opts.cfgpack";
 }
 
-static int seh_patch_inmemory_user_opts(void* objman, const char* rel_path, const proto::SimOptsPayload* opts, int* out_found) {
+static int seh_patch_inmemory_user_opts(void* objman, const char* rel_path, const proto::SimOptsPayload* opts,
+                                        int* out_found, uint32_t* out_changed_mask, uint32_t* out_old_vals) {
     int patched = 0;
     int found = 0;
+    int missing = 0;
     __try {
         if (!objman || !rel_path || !opts || opts->valid_mask == 0) return 0;
         auto om_vt = *reinterpret_cast<void***>(objman);
@@ -346,25 +349,8 @@ static int seh_patch_inmemory_user_opts(void* objman, const char* rel_path, cons
 
         DWORD old_prot = 0;
         bool prot_changed = (VirtualProtect(data, sz, PAGE_WRITECOPY, &old_prot) != 0);
-        for (size_t pos = 0x20; pos + 36 <= sz; pos += 0x20) {
-            const char* nm = reinterpret_cast<const char*>(data + pos);
-            if (nm[0] < 'a' || nm[0] > 'z') continue;
-            size_t nlen = strnlen(nm, 32);
-            if (nlen < 3 || nlen >= 32) continue;
-            for (size_t k = 0; k < proto::SIM_OPT_COUNT; ++k) {
-                if ((opts->valid_mask & (1u << k)) == 0) continue;
-                if (strcmp(nm, proto::kSimOptNames[k]) == 0) {
-                    found++;
-                    uint32_t cur_v = 0;
-                    memcpy(&cur_v, data + pos + 32, 4);
-                    if (cur_v != opts->values[k]) {
-                        memcpy(data + pos + 32, &opts->values[k], 4);
-                        patched++;
-                    }
-                    break;
-                }
-            }
-        }
+        patched = gtmf::azcf::patch_sim_opts_in_buffer(
+            data, sz, opts, &found, &missing, out_changed_mask, out_old_vals);
         if (prot_changed) {
             DWORD dummy = 0;
             VirtualProtect(data, sz, old_prot, &dummy);
@@ -375,6 +361,53 @@ static int seh_patch_inmemory_user_opts(void* objman, const char* rel_path, cons
     if (out_found) *out_found = found;
     return patched;
 }
+
+using EnvGetBool_t = uint8_t(__fastcall*)(void* env);
+EnvGetBool_t g_orig_EnvGetPopTurret = nullptr;
+std::atomic<int> g_override_pop_turret{-1}; // -1 = use local, 0/1 = Host synced value
+
+uint8_t __fastcall Detour_EnvGetPopTurret(void* env) {
+    int ov = g_override_pop_turret.load();
+    if (ov >= 0 && g_is_tacgame.load() && !coop::LockstepManager::instance().is_host()) {
+        return static_cast<uint8_t>(ov != 0 ? 1 : 0);
+    }
+    return g_orig_EnvGetPopTurret ? g_orig_EnvGetPopTurret(env) : 0;
+}
+
+void hook_env_pop_turret_vtable(uintptr_t base_main) {
+    if (!base_main || g_orig_EnvGetPopTurret) return;
+    auto** vt = reinterpret_cast<void**>(base_main + rva::MAIN_ENV_VTABLE);
+    void* expected_blood = reinterpret_cast<void*>(base_main + rva::MAIN_ENV_GET_BLOOD);
+    void* expected_pop   = reinterpret_cast<void*>(base_main + rva::MAIN_ENV_GET_POP_TURRET);
+    if (vt[rva::ENV_VT_GET_BLOOD / 8] != expected_blood ||
+        vt[rva::ENV_VT_GET_POP_TURRET / 8] != expected_pop) {
+        LOG_WARN("Skipped i_env::get_pop_turret hook: vtable signature mismatch");
+        return;
+    }
+    DWORD old_prot = 0;
+    void** slot = &vt[rva::ENV_VT_GET_POP_TURRET / 8];
+    if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+        g_orig_EnvGetPopTurret = reinterpret_cast<EnvGetBool_t>(*slot);
+        *slot = reinterpret_cast<void*>(&Detour_EnvGetPopTurret);
+        VirtualProtect(slot, sizeof(void*), old_prot, &old_prot);
+        LOG_INFO("Hooked i_env::get_pop_turret vtable (+0x28) for early Client sim-opt parity");
+    }
+}
+
+void unhook_env_pop_turret_vtable(uintptr_t base_main) {
+    if (!base_main || !g_orig_EnvGetPopTurret) return;
+    auto** vt = reinterpret_cast<void**>(base_main + rva::MAIN_ENV_VTABLE);
+    void** slot = &vt[rva::ENV_VT_GET_POP_TURRET / 8];
+    DWORD old_prot = 0;
+    if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+        *slot = reinterpret_cast<void*>(g_orig_EnvGetPopTurret);
+        VirtualProtect(slot, sizeof(void*), old_prot, &old_prot);
+    }
+    g_orig_EnvGetPopTurret = nullptr;
+    g_override_pop_turret.store(-1);
+}
+
+std::atomic<bool> g_audio_activate_ensured{false};
 
 using CreateFileA_t = HANDLE(WINAPI*)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 CreateFileA_t g_orig_ShellCreateFileA = nullptr;
@@ -1717,12 +1750,38 @@ void __fastcall Detour_SetBattleSeed(void* objman, uint32_t seed) {
         }
         // Also patch any pre-cached in-memory AZCF user_opts.cfgpack buffer in i_filesys with Host's sim opts!
         proto::SimOptsPayload host_opts{};
+        if (!coop::LockstepManager::instance().has_synced_sim_opts(host_opts)) {
+            for (int w = 0; w < 50 && !coop::LockstepManager::instance().has_synced_sim_opts(host_opts); ++w) {
+                Sleep(10);
+            }
+        }
         if (coop::LockstepManager::instance().has_synced_sim_opts(host_opts)) {
+            // Sync pop_turret immediately via i_env vtable override (i_env reads it ~2ms before SetBattleSeed!)
+            for (size_t k = 0; k < proto::SIM_OPT_COUNT; ++k) {
+                if ((host_opts.valid_mask & (1u << k)) && strcmp(proto::kSimOptNames[k], "pop_turret") == 0) {
+                    g_override_pop_turret.store(host_opts.values[k] ? 1 : 0);
+                    break;
+                }
+            }
             std::string rel_opts = resolve_active_user_opts_relpath();
             int found_keys = 0;
-            int patched_keys = seh_patch_inmemory_user_opts(objman, rel_opts.c_str(), &host_opts, &found_keys);
-            LOG_INFO("Client in-memory user_opts sync ('%s'): found=%d patched=%d (mask=0x%03X)",
-                     rel_opts.c_str(), found_keys, patched_keys, host_opts.valid_mask);
+            uint32_t changed_mask = 0;
+            uint32_t old_vals[proto::SIM_OPT_COUNT] = {};
+            int patched_keys = seh_patch_inmemory_user_opts(
+                objman, rel_opts.c_str(), &host_opts, &found_keys, &changed_mask, old_vals);
+            std::string diff_str;
+            for (size_t k = 0; k < proto::SIM_OPT_COUNT; ++k) {
+                if (changed_mask & (1u << k)) {
+                    if (!diff_str.empty()) diff_str += ", ";
+                    diff_str += std::string(proto::kSimOptNames[k]) + ":" +
+                                std::to_string(old_vals[k]) + "->" + std::to_string(host_opts.values[k]);
+                }
+            }
+            LOG_INFO("Client in-memory user_opts sync ('%s'): found=%d patched=%d (mask=0x%03X)%s%s",
+                     rel_opts.c_str(), found_keys, patched_keys, host_opts.valid_mask,
+                     diff_str.empty() ? "" : " changes=", diff_str.c_str());
+        } else {
+            LOG_WARN("Client did not receive Host SimOptsSync before SetBattleSeed; sim options may differ!");
         }
     } else {
         LOG_INFO("DT1 SetBattleSeed observed: 0x%08X (objman=%p)", seed, objman);
@@ -2361,6 +2420,12 @@ void __fastcall Detour_InterfUpdate(void* intereff, float dt) {
         arm_outer_lockstep_if_ready();
         engage_path_lockstep_barrier();
     }
+    if (g_is_tacgame.load() && is_coop_keepalive_active() && !g_audio_activate_ensured.exchange(true)) {
+        HWND hw = g_game_hwnd.load();
+        if (hw) {
+            PostMessageA(hw, WM_ACTIVATEAPP, TRUE, 0);
+        }
+    }
     auto& ls = coop::LockstepManager::instance();
     auto snap = ls.get_hud_snapshot();
     if ((!snap.bridge_connected || snap.peer_dropped_mid_battle) && g_outer_lockstep_armed.load()) {
@@ -2599,6 +2664,7 @@ bool install_all_hooks(bool& out_is_tacgame) {
                        reinterpret_cast<void*>(&Detour_MainGetKeyboardState),
                        reinterpret_cast<void**>(&g_orig_MainGetKeyboardState));
         if (out_is_tacgame) {
+            hook_env_pop_turret_vtable(g_base_main);
             hook_iat_entry(h_main, "KERNEL32.dll", "CreateFileA",
                            reinterpret_cast<void*>(&Detour_MainCreateFileA),
                            reinterpret_cast<void**>(&g_orig_MainCreateFileA));
@@ -2757,6 +2823,7 @@ void remove_all_hooks() {
         *reinterpret_cast<uint8_t*>(ts + 0x04)  = 0;
     }
     remove_physic_ptrhash_patches();
+    unhook_env_pop_turret_vtable(g_base_main);
     hook::remove_inline(g_hk_squad_voice_tick);
     g_squad_voice_lcg_init = false;
     hook::remove_inline(g_hk_human_voice_tick);

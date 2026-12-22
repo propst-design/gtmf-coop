@@ -1360,22 +1360,24 @@ void render_hud(IDXGISwapChain* sc) {
     g_last_sw = sw;
     g_last_sh = sh;
 
+    static bool s_prev_dropped = false;
+    if (snap.peer_dropped_mid_battle && !s_prev_dropped) {
+        show_toast("PARTNER DISCONNECTED -- RETURNED TO SINGLE-PLAYER", 12000);
+    }
+    s_prev_dropped = snap.peer_dropped_mid_battle;
+
     bool is_tac = coop::LockstepManager::instance().is_tacgame();
     bool has_plg = is_tac && plugin_host::has_plugins();
     bool show_main_menu_pill = !is_tac;
     bool show_hud_card = g_visible.load() && (snap.bridge_connected || g_user_toggled_hud);
     bool show_menu = g_menu_open.load() || g_menu_anim > 0.01f;
+    bool show_drop_banner = is_tac && snap.peer_dropped_mid_battle;
+    bool show_screen_toast = !show_menu && !g_toast_msg.empty() && GetTickCount64() < g_toast_until_ms;
 
-    if (!show_main_menu_pill && !show_hud_card && !show_menu && !has_plg) {
+    if (!show_main_menu_pill && !show_hud_card && !show_menu && !has_plg && !show_drop_banner && !show_screen_toast) {
         g_pill_rect = {};
         return;
     }
-
-    static bool s_prev_dropped = false;
-    if (snap.peer_dropped_mid_battle && !s_prev_dropped) {
-        show_toast("PARTNER DISCONNECTED -- RETURNED TO SINGLE-PLAYER", 6000);
-    }
-    s_prev_dropped = snap.peer_dropped_mid_battle;
 
     bool show_warn_bar = snap.version_mismatch || snap.mods_mismatch || snap.sim_opts_mismatch || snap.peer_dropped_mid_battle;
     bool show_deploy_bar = snap.lockstep_active && !snap.battle_started && !snap.desync_detected && !show_warn_bar;
@@ -1409,7 +1411,7 @@ void render_hud(IDXGISwapChain* sc) {
 
     // Status LED color shared by pill & HUD card
     float lr = 0.90f, lg = 0.68f, lb = 0.22f; // amber = waiting
-    if (snap.desync_detected)        { lr = 0.96f; lg = 0.20f; lb = 0.20f; }
+    if (snap.desync_detected || snap.peer_dropped_mid_battle) { lr = 0.96f; lg = 0.22f; lb = 0.18f; }
     else if (snap.lockstep_active)   { lr = 0.26f; lg = 0.90f; lb = 0.38f; }
     else if (snap.peer_connected)    { lr = 0.26f; lg = 0.86f; lb = 0.94f; }
     else if (!snap.bridge_connected) { lr = 0.55f; lg = 0.55f; lb = 0.55f; }
@@ -1521,6 +1523,31 @@ void render_hud(IDXGISwapChain* sc) {
                 push_text(px + 14.0f, py + 77.0f, 1.25f, line4, 0.96f, 0.96f, 0.88f, 1.0f, sw, sh);
             }
         }
+    }
+
+    // Unmistakable top-center disconnect banner (visible even when F9 hid the HUD!)
+    if (show_drop_banner && !show_menu) {
+        float pulse = 0.65f + 0.35f * sinf(static_cast<float>(GetTickCount64() % 1200ULL) * (6.283185f / 1200.0f));
+        const char* btxt = "PARTNER DISCONNECTED -- NOW PLAYING SINGLE-PLAYER (START FRESH BATTLE FOR CO-OP)";
+        float bw = (sw - 120.0f < 740.0f) ? (sw - 120.0f) : 740.0f;
+        if (bw < 320.0f) bw = 320.0f;
+        float bh = 32.0f;
+        float bx = (sw - bw) * 0.5f;
+        float by = 156.0f;
+        push_rect(bx + 3.0f, by + 3.0f, bw, bh, 0.0f, 0.0f, 0.0f, 0.55f, sw, sh);
+        push_rect(bx, by, bw, bh, 0.44f, 0.10f, 0.06f, 0.94f, sw, sh);
+        push_border(bx, by, bw, bh, 2.0f, 1.0f, 0.45f * pulse + 0.25f, 0.18f, 0.98f, sw, sh);
+        push_text_centered(bx, by, bw, bh, 1.25f, btxt, 1.0f, 0.95f, 0.88f, 1.0f, sw, sh);
+    } else if (show_screen_toast) {
+        float tw = static_cast<float>(g_toast_msg.size()) * 6.0f * 1.22f + 28.0f;
+        if (tw > sw - 80.0f) tw = sw - 80.0f;
+        float th = 28.0f;
+        float tx = (sw - tw) * 0.5f;
+        float ty = 156.0f;
+        push_rect(tx + 2.0f, ty + 2.0f, tw, th, 0.0f, 0.0f, 0.0f, 0.48f, sw, sh);
+        push_rect(tx, ty, tw, th, 0.09f, 0.11f, 0.09f, 0.92f, sw, sh);
+        push_border(tx, ty, tw, th, 1.0f, 0.86f, 0.68f, 0.28f, 0.90f, sw, sh);
+        push_text_centered(tx, ty, tw, th, 1.22f, g_toast_msg.c_str(), 0.98f, 0.92f, 0.64f, 1.0f, sw, sh);
     }
 
     // Draw interactive In-Game Co-op Menu modal on top of everything
