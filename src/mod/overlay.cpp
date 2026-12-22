@@ -216,11 +216,11 @@ void spawn_coop_bridge_from_menu(bool as_host) {
     char cmd[512];
     if (as_host) {
         snprintf(cmd, sizeof(cmd),
-                 "\"gtmf_coop_bridge.exe\" --host --port %d --slot %d --name \"%s\" --delay %d%s",
+                 "\"gtmf_coop_bridge.exe\" --host --port %d --slot %d --name \"%s\" --delay %d --auto-exit%s",
                  port, slot, name.c_str(), g_cfg.input_delay, wp_arg.c_str());
     } else {
         snprintf(cmd, sizeof(cmd),
-                 "\"gtmf_coop_bridge.exe\" --join %s --port %d --slot %d --name \"%s\" --delay %d%s",
+                 "\"gtmf_coop_bridge.exe\" --join %s --port %d --slot %d --name \"%s\" --delay %d --auto-exit%s",
                  ip.c_str(), port, slot, name.c_str(), g_cfg.input_delay, wp_arg.c_str());
     }
 

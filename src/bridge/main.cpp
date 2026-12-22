@@ -2,6 +2,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <tlhelp32.h>
 
 #include "../common/protocol.h"
 #include "../common/log.h"
@@ -55,6 +56,9 @@ public:
     uint32_t auto_start_turn = 0; // optional automated test trigger (0 = disabled)
     uint32_t sim_rtt_ms = 0;      // optional simulated WAN RTT (delays outbound TCP by sim_rtt_ms/2)
     bool     auto_launch_tac = true; // Client auto-launches tacgame when Host starts a battle
+    bool     auto_exit_when_no_game = false; // Auto-exit when spawned hidden from in-game menu and game exits/crashes
+    uint32_t auto_exit_grace_ms = 4000;      // Grace period with no pipe & no game process before exiting
+    std::string watch_exe = "starter_x64.exe";
     std::string client_winpos;       // Optional GTMF_COOP_WINPOS for auto-launched tacgame
 
     // Client-side tacgame_image.cfgpack receive buffer (handled in Bridge so Client works even without opgame open!)
@@ -66,6 +70,7 @@ public:
     std::atomic<bool> running{true};
     std::atomic<bool> peer_connected{false};
     std::atomic<bool> local_pipe_connected{false};
+    std::atomic<bool> tac_launch_in_progress{false};
     std::atomic<bool> local_in_tac{false};
     std::atomic<bool> peer_in_tac{false};
     std::atomic<bool> local_battle_loaded{false};
@@ -74,6 +79,7 @@ public:
 
     std::mutex mtx;
     std::string peer_name = "Peer";
+    SOCKET listen_sock = INVALID_SOCKET;
     SOCKET peer_sock = INVALID_SOCKET;
     std::deque<NetMsg> peer_outbox;
     std::deque<NetMsg> pipe_outbox;
@@ -124,10 +130,86 @@ public:
                                     (battle_started ? 4u : 0u));
     }
 
+    static bool is_process_running(const char* exe_name) {
+        if (!exe_name || !exe_name[0]) return false;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE) return true; // Fail safe on transient snapshot error
+        PROCESSENTRY32 pe{};
+        pe.dwSize = sizeof(pe);
+        bool found = false;
+        if (Process32First(snap, &pe)) {
+            do {
+                if (_stricmp(pe.szExeFile, exe_name) == 0) {
+                    found = true;
+                    break;
+                }
+            } while (Process32Next(snap, &pe));
+        }
+        CloseHandle(snap);
+        return found;
+    }
+
+    void request_shutdown(const char* reason) {
+        if (!running.exchange(false)) return;
+        LOG_INFO("Bridge shutting down: %s", reason ? reason : "requested");
+        printf("[BRIDGE] Shutting down (%s)...\n", reason ? reason : "requested");
+        SOCKET ls = INVALID_SOCKET;
+        SOCKET ps = INVALID_SOCKET;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            ls = listen_sock;
+            listen_sock = INVALID_SOCKET;
+            ps = peer_sock;
+            peer_sock = INVALID_SOCKET;
+        }
+        if (ls != INVALID_SOCKET) {
+            closesocket(ls);
+        }
+        if (ps != INVALID_SOCKET) {
+            shutdown(ps, SD_BOTH);
+            closesocket(ps);
+        }
+    }
+
+    void watchdog_loop() {
+        auto no_game_since = std::chrono::steady_clock::time_point{};
+        bool tracking_absence = false;
+        while (running.load()) {
+            Sleep(250);
+            if (!running.load()) break;
+
+            if (local_pipe_connected.load() || tac_launch_in_progress.load() ||
+                is_process_running(watch_exe.c_str())) {
+                tracking_absence = false;
+                continue;
+            }
+
+            auto now = std::chrono::steady_clock::now();
+            if (!tracking_absence) {
+                tracking_absence = true;
+                no_game_since = now;
+            } else {
+                auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - no_game_since).count();
+                if (elapsed_ms >= static_cast<long long>(auto_exit_grace_ms)) {
+                    LOG_INFO("No %s process running for %lldms (pipe disconnected) -> auto-exiting bridge",
+                             watch_exe.c_str(), elapsed_ms);
+                    request_shutdown("game exited or crashed");
+                    break;
+                }
+            }
+        }
+    }
+
     void launch_client_tacgame_async() {
         int my_slot = slot;
         std::string wp = client_winpos;
+        tac_launch_in_progress.store(true);
         std::thread([this, my_slot, wp]() {
+            struct LaunchGuard {
+                std::atomic<bool>& flag;
+                ~LaunchGuard() { flag.store(false); }
+            } guard{tac_launch_in_progress};
             // If Client opgame is currently holding the pipe, wait briefly for it to exit cleanly
             if (local_pipe_connected.load() && !local_in_tac.load()) {
                 for (int i = 0; i < 40 && local_pipe_connected.load(); ++i) {
@@ -518,8 +600,7 @@ public:
         }
         case MsgType::ShutdownBridge: {
             printf("[MOD] Shutdown requested from in-game Co-op menu -> stopping bridge.\n");
-            LOG_INFO("ShutdownBridge received from in-game menu -> exiting cleanly");
-            running.store(false);
+            request_shutdown("in-game menu disconnect");
             break;
         }
         default:
@@ -724,6 +805,10 @@ public:
     void run_peer_session(SOCKET s) {
         BOOL nodelay = TRUE;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            peer_sock = s;
+        }
 
         peer_connected.store(true);
         printf("[NET] Peer TCP connected!\n");
@@ -780,8 +865,18 @@ public:
         }
 
         session_alive.store(false);
-        shutdown(s, SD_BOTH);
-        closesocket(s);
+        SOCKET to_close = INVALID_SOCKET;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (peer_sock == s) {
+                to_close = peer_sock;
+                peer_sock = INVALID_SOCKET;
+            }
+        }
+        if (to_close != INVALID_SOCKET) {
+            shutdown(to_close, SD_BOTH);
+            closesocket(to_close);
+        }
         if (writer.joinable()) writer.join();
 
         peer_connected.store(false);
@@ -813,10 +908,24 @@ public:
                     continue;
                 }
                 printf("[HOST] Listening on TCP 0.0.0.0:%u (slot %d)...\n", port, slot);
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    listen_sock = ls;
+                }
                 SOCKET cs = accept(ls, nullptr, nullptr);
-                closesocket(ls);
-                if (cs != INVALID_SOCKET && running.load()) {
-                    run_peer_session(cs);
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    if (listen_sock == ls) {
+                        listen_sock = INVALID_SOCKET;
+                        closesocket(ls);
+                    }
+                }
+                if (cs != INVALID_SOCKET) {
+                    if (running.load()) {
+                        run_peer_session(cs);
+                    } else {
+                        closesocket(cs);
+                    }
                 }
             } else {
                 SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -953,10 +1062,20 @@ int main(int argc, char** argv) {
         else if (a == "--sim-rtt-ms" && i + 1 < argc) b.sim_rtt_ms = static_cast<uint32_t>(atoi(argv[++i]));
         else if (a == "--winpos" && i + 1 < argc) b.client_winpos = argv[++i];
         else if (a == "--no-auto-launch") b.auto_launch_tac = false;
+        else if (a == "--auto-exit") b.auto_exit_when_no_game = true;
+        else if (a == "--auto-exit-ms" && i + 1 < argc) {
+            b.auto_exit_when_no_game = true;
+            int ms = atoi(argv[++i]);
+            if (ms >= 500 && ms <= 60000) b.auto_exit_grace_ms = static_cast<uint32_t>(ms);
+        }
+        else if (a == "--watch-exe" && i + 1 < argc) b.watch_exe = argv[++i];
     }
     if (b.player_name == "Player" || b.player_name.empty()) b.player_name = b.is_host ? "Host" : "Client";
 
     gtmf::log::init("bridge", b.slot);
+    LOG_INFO("Bridge started (role=%s, slot=%d, port=%u, delay=%u, auto_exit=%d, grace=%ums)",
+             b.is_host ? "HOST" : "CLIENT", b.slot, b.port, b.input_delay,
+             b.auto_exit_when_no_game ? 1 : 0, b.auto_exit_grace_ms);
     printf("=============================================================\n");
     printf("  GTMF Co-op Bridge (%s) | Slot %d | Port %u | Step %ums | Delay %u%s\n",
            b.is_host ? "HOST" : ("CLIENT -> " + b.host_ip).c_str(),
@@ -968,77 +1087,90 @@ int main(int argc, char** argv) {
     std::thread t_tcp(&Bridge::tcp_loop, &b);
     std::thread t_pipe(&Bridge::pipe_loop, &b);
     std::thread t_pace(&Bridge::lockstep_pacing_loop, &b);
-
-    std::string line;
-    while (b.running.load()) {
-        if (!std::getline(std::cin, line)) {
-            // Non-interactive / redirected stdin: stay alive until terminated
-            Sleep(250);
-            continue;
-        }
-        if (line == "quit" || line == "exit") {
-            b.running.store(false);
-            break;
-        } else if (line == "status") {
-            std::lock_guard<std::mutex> lk(b.mtx);
-            printf("[STATUS] pipe=%d peer=%d local_tac=%d peer_tac=%d lockstep=%d turn=%u rtt=%ums paused=%d spd=%.1fx\n",
-                   b.local_pipe_connected.load(), b.peer_connected.load(),
-                   b.local_in_tac.load(), b.peer_in_tac.load(),
-                   b.lockstep_running ? 1 : 0, b.next_commit_turn, b.rtt_ms.load(),
-                   b.desired_paused ? 1 : 0, b.desired_speed / 100.0f);
-        } else if (line == "launch" && b.is_host) {
-            // Host convenience command: stream current tacgame_image.cfgpack to Client and launch both!
-            std::ifstream f("data\\common\\shared\\config\\tacgame_image.cfgpack", std::ios::binary | std::ios::ate);
-            if (!f) {
-                printf("[HOST] Could not open data\\common\\shared\\config\\tacgame_image.cfgpack\n");
-            } else {
-                auto sz = static_cast<size_t>(f.tellg());
-                f.seekg(0);
-                std::vector<uint8_t> buf(sz);
-                f.read(reinterpret_cast<char*>(buf.data()), sz);
-                TacImageBeginPayload beg{static_cast<uint32_t>(sz), crc32_compute(buf.data(), buf.size()), 0};
-                printf("[HOST] Streaming tacgame_image.cfgpack (%zu bytes, CRC 0x%08X) to Client...\n", sz, beg.crc32);
-                b.queue_peer(MsgType::TacImageBegin, &beg, sizeof(beg));
-                constexpr size_t CHUNK = 32768;
-                for (size_t off = 0; off < sz; off += CHUNK) {
-                    size_t n = (sz - off < CHUNK) ? (sz - off) : CHUNK;
-                    std::vector<uint8_t> pkt(4 + n);
-                    uint32_t off32 = static_cast<uint32_t>(off);
-                    memcpy(pkt.data(), &off32, 4);
-                    memcpy(pkt.data() + 4, buf.data() + off, n);
-                    b.queue_peer(MsgType::TacImageChunk, pkt.data(), pkt.size());
-                }
-                b.queue_peer(MsgType::TacImageEnd, nullptr, 0);
-                b.launch_client_tacgame_async();
-            }
-        } else if (line == "start" && b.is_host) {
-            printf("[HOST] Triggering synchronized End Placement + Start Battle...\n");
-            {
-                std::lock_guard<std::mutex> lk(b.mtx);
-                b.host_deploy_ready = true;
-                b.client_deploy_ready = true;
-                b.battle_started = true;
-                b.broadcast_deploy_flags_locked();
-            }
-            b.queue_pipe(MsgType::StartBattleGo, nullptr, 0);
-        } else if (line == "ready") {
-            LocalControlPayload c{3, 0, 0};
-            b.handle_mod_msg(MsgType::LocalControlReq, reinterpret_cast<uint8_t*>(&c), sizeof(c));
-        } else if (line == "pause") {
-            LocalControlPayload c{1, 0, 0};
-            b.handle_mod_msg(MsgType::LocalControlReq, reinterpret_cast<uint8_t*>(&c), sizeof(c));
-        } else if (line.rfind("speed ", 0) == 0) {
-            uint16_t sp = static_cast<uint16_t>(atoi(line.c_str() + 6));
-            LocalControlPayload c{2, 0, sp};
-            b.handle_mod_msg(MsgType::LocalControlReq, reinterpret_cast<uint8_t*>(&c), sizeof(c));
-        }
+    std::thread t_watch;
+    if (b.auto_exit_when_no_game) {
+        t_watch = std::thread(&Bridge::watchdog_loop, &b);
     }
 
-    b.running.store(false);
+    std::thread t_stdin([&b]() {
+        std::string line;
+        while (b.running.load()) {
+            if (!std::getline(std::cin, line)) {
+                // Non-interactive / redirected / detached stdin: stop reading console commands
+                break;
+            }
+            if (!b.running.load()) break;
+            if (line == "quit" || line == "exit") {
+                b.request_shutdown("console quit");
+                break;
+            } else if (line == "status") {
+                std::lock_guard<std::mutex> lk(b.mtx);
+                printf("[STATUS] pipe=%d peer=%d local_tac=%d peer_tac=%d lockstep=%d turn=%u rtt=%ums paused=%d spd=%.1fx\n",
+                       b.local_pipe_connected.load(), b.peer_connected.load(),
+                       b.local_in_tac.load(), b.peer_in_tac.load(),
+                       b.lockstep_running ? 1 : 0, b.next_commit_turn, b.rtt_ms.load(),
+                       b.desired_paused ? 1 : 0, b.desired_speed / 100.0f);
+            } else if (line == "launch" && b.is_host) {
+                // Host convenience command: stream current tacgame_image.cfgpack to Client and launch both!
+                std::ifstream f("data\\common\\shared\\config\\tacgame_image.cfgpack", std::ios::binary | std::ios::ate);
+                if (!f) {
+                    printf("[HOST] Could not open data\\common\\shared\\config\\tacgame_image.cfgpack\n");
+                } else {
+                    auto sz = static_cast<size_t>(f.tellg());
+                    f.seekg(0);
+                    std::vector<uint8_t> buf(sz);
+                    f.read(reinterpret_cast<char*>(buf.data()), sz);
+                    TacImageBeginPayload beg{static_cast<uint32_t>(sz), crc32_compute(buf.data(), buf.size()), 0};
+                    printf("[HOST] Streaming tacgame_image.cfgpack (%zu bytes, CRC 0x%08X) to Client...\n", sz, beg.crc32);
+                    b.queue_peer(MsgType::TacImageBegin, &beg, sizeof(beg));
+                    constexpr size_t CHUNK = 32768;
+                    for (size_t off = 0; off < sz; off += CHUNK) {
+                        size_t n = (sz - off < CHUNK) ? (sz - off) : CHUNK;
+                        std::vector<uint8_t> pkt(4 + n);
+                        uint32_t off32 = static_cast<uint32_t>(off);
+                        memcpy(pkt.data(), &off32, 4);
+                        memcpy(pkt.data() + 4, buf.data() + off, n);
+                        b.queue_peer(MsgType::TacImageChunk, pkt.data(), pkt.size());
+                    }
+                    b.queue_peer(MsgType::TacImageEnd, nullptr, 0);
+                    b.launch_client_tacgame_async();
+                }
+            } else if (line == "start" && b.is_host) {
+                printf("[HOST] Triggering synchronized End Placement + Start Battle...\n");
+                {
+                    std::lock_guard<std::mutex> lk(b.mtx);
+                    b.host_deploy_ready = true;
+                    b.client_deploy_ready = true;
+                    b.battle_started = true;
+                    b.broadcast_deploy_flags_locked();
+                }
+                b.queue_pipe(MsgType::StartBattleGo, nullptr, 0);
+            } else if (line == "ready") {
+                LocalControlPayload c{3, 0, 0};
+                b.handle_mod_msg(MsgType::LocalControlReq, reinterpret_cast<uint8_t*>(&c), sizeof(c));
+            } else if (line == "pause") {
+                LocalControlPayload c{1, 0, 0};
+                b.handle_mod_msg(MsgType::LocalControlReq, reinterpret_cast<uint8_t*>(&c), sizeof(c));
+            } else if (line.rfind("speed ", 0) == 0) {
+                uint16_t sp = static_cast<uint16_t>(atoi(line.c_str() + 6));
+                LocalControlPayload c{2, 0, sp};
+                b.handle_mod_msg(MsgType::LocalControlReq, reinterpret_cast<uint8_t*>(&c), sizeof(c));
+            }
+        }
+    });
+
+    while (b.running.load()) {
+        Sleep(100);
+    }
+
+    b.request_shutdown("main loop ended");
+    Sleep(50);
+    t_stdin.detach();
     t_tcp.detach();
     t_pipe.detach();
     t_pace.detach();
+    if (t_watch.joinable()) t_watch.detach();
     gtmf::log::shutdown();
     WSACleanup();
-    return 0;
+    ExitProcess(0);
 }
