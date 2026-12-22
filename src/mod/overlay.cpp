@@ -1,6 +1,7 @@
 #include "overlay.h"
 #include "lockstep.h"
 #include "engine_hooks.h"
+#include "plugin_host.h"
 #include "../common/hook.h"
 #include "../common/log.h"
 
@@ -745,6 +746,72 @@ void render_diegetic_markers(const coop::HudSnapshot& snap, float sw, float sh) 
     }
 }
 
+// Plugin overlay draw bridge (bound per frame to current swapchain dims & camera)
+static float                 g_plg_sw = 1280.0f;
+static float                 g_plg_sh = 720.0f;
+static bool                  g_plg_has_cam = false;
+static engine::DiegeticScene g_plg_cam{};
+static bool                  g_plg_close_req = false;
+
+static void plg_push_rect(float x, float y, float w, float h, float r, float g, float b, float a) {
+    push_rect(x, y, w, h, r, g, b, a, g_plg_sw, g_plg_sh);
+}
+static void plg_push_border(float x, float y, float w, float h, float t, float r, float g, float b, float a) {
+    push_rect(x, y, w, t, r, g, b, a, g_plg_sw, g_plg_sh);
+    push_rect(x, y + h - t, w, t, r, g, b, a, g_plg_sw, g_plg_sh);
+    push_rect(x, y, t, h, r, g, b, a, g_plg_sw, g_plg_sh);
+    push_rect(x + w - t, y, t, h, r, g, b, a, g_plg_sw, g_plg_sh);
+}
+static void plg_push_line(float x0, float y0, float x1, float y1, float t, float r, float g, float b, float a) {
+    push_line(x0, y0, x1, y1, t, r, g, b, a, g_plg_sw, g_plg_sh);
+}
+static void plg_push_tri(float x0, float y0, float x1, float y1, float x2, float y2, float r, float g, float b, float a) {
+    push_tri(x0, y0, x1, y1, x2, y2, r, g, b, a, g_plg_sw, g_plg_sh);
+}
+static void plg_push_ring(float cx, float cy, float rad, float t, int segs, float r, float g, float b, float a) {
+    push_ring(cx, cy, rad, t, segs, r, g, b, a, g_plg_sw, g_plg_sh);
+}
+static void plg_push_text(float x, float y, float sc, const char* txt, float r, float g, float b, float a) {
+    push_text(x, y, sc, txt ? txt : "", r, g, b, a, g_plg_sw, g_plg_sh);
+}
+void push_text_centered(float x, float y, float w, float h, float scale, const char* txt,
+                        float r, float g, float b, float a, float sw, float sh);
+static void plg_push_text_centered(float x, float y, float w, float h, float sc, const char* txt, float r, float g, float b, float a) {
+    push_text_centered(x, y, w, h, sc, txt ? txt : "", r, g, b, a, g_plg_sw, g_plg_sh);
+}
+static void plg_push_pill_tag(float cx, float cy, float sc, const char* txt, float ar, float ag, float ab, float a) {
+    push_pill_tag(cx, cy, sc, txt ? txt : "", ar, ag, ab, a, g_plg_sw, g_plg_sh);
+}
+static bool plg_project_world(float wx, float wy, float wz, float* out_sx, float* out_sy) {
+    if (!g_plg_has_cam || !out_sx || !out_sy) return false;
+    bool in_front = false;
+    return project_world_to_screen(g_plg_cam.view_proj, wx, wy, wz, g_plg_sw, g_plg_sh, *out_sx, *out_sy, in_front) && in_front;
+}
+bool ui_button(float x, float y, float w, float h, const char* label, float scale,
+               float ar, float ag, float ab, bool active, bool disabled, float alpha, float sw, float sh);
+static bool plg_ui_button(float x, float y, float w, float h, const char* label, float sc,
+                          float ar, float ag, float ab, bool active, bool disabled, float alpha) {
+    return ui_button(x, y, w, h, label ? label : "", sc, ar, ag, ab, active, disabled, alpha, g_plg_sw, g_plg_sh);
+}
+static void plg_show_toast(const char* msg) {
+    if (msg) show_toast(msg);
+}
+static void plg_close_menu() {
+    g_plg_close_req = true;
+}
+
+static GtmfOverlayDrawV1 make_plugin_draw(float sw, float sh) {
+    g_plg_sw = sw;
+    g_plg_sh = sh;
+    g_plg_has_cam = engine::get_diegetic_scene(g_plg_cam);
+    g_plg_close_req = false;
+    return GtmfOverlayDrawV1{
+        &plg_push_rect, &plg_push_border, &plg_push_line, &plg_push_tri, &plg_push_ring,
+        &plg_push_text, &plg_push_text_centered, &plg_push_pill_tag, &plg_project_world,
+        &plg_ui_button, &plg_show_toast, &plg_close_menu, sw, sh
+    };
+}
+
 void push_border(float x, float y, float w, float h, float thick,
                  float r, float g, float b, float a, float sw, float sh) {
     push_rect(x, y, w, thick, r, g, b, a, sw, sh);
@@ -912,7 +979,7 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
     push_rect(0.0f, 0.0f, sw, sh, 0.02f, 0.03f, 0.025f, 0.52f * a, sw, sh);
 
     float mw = 640.0f;
-    float mh = 492.0f;
+    float mh = plugin_host::has_plugins() ? 566.0f : 492.0f;
     if (mw > sw - 28.0f) mw = sw - 28.0f;
     if (mh > sh - 28.0f) mh = sh - 28.0f;
     float mx = (sw - mw) * 0.5f;
@@ -1141,8 +1208,23 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
             coop::LockstepManager::instance().request_speed_set(200);
         }
 
+        // Optional attached gameplay plugin slots (e.g. gtmf-trench-dig)
+        float bny = cy + 294.0f;
+        if (plugin_host::has_plugins()) {
+            GtmfOverlayDrawV1 pdraw = make_plugin_draw(sw, sh);
+            float ph_used = plugin_host::render_battle_tab_slots(
+                &pdraw, cx, bny, cw, a,
+                coop::LockstepManager::instance().is_tacgame(),
+                engine::is_battle_phase_started());
+            if (g_plg_close_req) {
+                set_menu_open(false);
+                g_click_pending = false;
+                return;
+            }
+            if (ph_used > 0.0f) bny += ph_used + 10.0f;
+        }
+
         // Sync Banner
-        float bny = cy + 306.0f;
         if (snap.desync_detected) {
             push_rect(cx, bny, cw, 44.0f, 0.46f, 0.08f, 0.08f, 0.94f * a, sw, sh);
             char ds[128];
@@ -1172,14 +1254,15 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
 
         // Hotkey reference box
         float hy = cy + 228.0f;
-        push_rect(cx, hy, cw, 124.0f, 0.05f, 0.07f, 0.06f, 0.90f * a, sw, sh);
-        push_border(cx, hy, cw, 124.0f, 1.0f, 0.30f, 0.36f, 0.28f, 0.80f * a, sw, sh);
+        push_rect(cx, hy, cw, 144.0f, 0.05f, 0.07f, 0.06f, 0.90f * a, sw, sh);
+        push_border(cx, hy, cw, 144.0f, 1.0f, 0.30f, 0.36f, 0.28f, 0.80f * a, sw, sh);
         push_text(cx + 12.0f, hy + 10.0f, 1.25f, "QUICK HOTKEY REFERENCE", 0.94f, 0.76f, 0.28f, a, sw, sh);
         push_text(cx + 12.0f, hy + 32.0f, 1.15f, "F6             : OPEN / CLOSE THIS CO-OP MENU", 0.86f, 0.90f, 0.84f, a, sw, sh);
         push_text(cx + 12.0f, hy + 50.0f, 1.15f, "F8             : TOGGLE DEPLOYMENT READY-UP", 0.86f, 0.90f, 0.84f, a, sw, sh);
         push_text(cx + 12.0f, hy + 68.0f, 1.15f, "F9 / F10       : TOGGLE HUD  |  CO-OP PAUSE (CTRL+F10 SPEED)", 0.86f, 0.90f, 0.84f, a, sw, sh);
         push_text(cx + 12.0f, hy + 86.0f, 1.15f, "ALT+LMB/RMB/E  : MOVE / ENEMY / DEFEND TACTICAL PING", 0.86f, 0.90f, 0.84f, a, sw, sh);
         push_text(cx + 12.0f, hy + 104.0f, 1.15f, "ALT+T          : CLAIM / RELEASE SELECTED PLATOON", 0.86f, 0.90f, 0.84f, a, sw, sh);
+        push_text(cx + 12.0f, hy + 122.0f, 1.15f, "ALT+D          : DIG 2-STAGE TRENCH (SELECTED INFANTRY)", 0.94f, 0.84f, 0.42f, a, sw, sh);
     }
 
     // Footer status / toast bar
@@ -1268,11 +1351,12 @@ void render_hud(IDXGISwapChain* sc) {
     g_last_sh = sh;
 
     bool is_tac = coop::LockstepManager::instance().is_tacgame();
+    bool has_plg = is_tac && plugin_host::has_plugins();
     bool show_main_menu_pill = !is_tac;
     bool show_hud_card = g_visible.load() && (snap.bridge_connected || g_user_toggled_hud);
     bool show_menu = g_menu_open.load() || g_menu_anim > 0.01f;
 
-    if (!show_main_menu_pill && !show_hud_card && !show_menu) {
+    if (!show_main_menu_pill && !show_hud_card && !show_menu && !has_plg) {
         g_pill_rect = {};
         return;
     }
@@ -1297,9 +1381,13 @@ void render_hud(IDXGISwapChain* sc) {
         push_rect(sw - bt, 0.0f, bt, sh, fr, fg, fb, fa, sw, sh);
     }
 
-    // Draw diegetic 3D / 2D tactical co-op markers underneath HUD & menu
+    // Draw diegetic 3D / 2D tactical co-op markers & attached plugin overlays underneath HUD & menu
     if (is_tac && snap.lockstep_active) {
         render_diegetic_markers(snap, sw, sh);
+    }
+    if (has_plg) {
+        GtmfOverlayDrawV1 pdraw = make_plugin_draw(sw, sh);
+        plugin_host::render_world_overlays(&pdraw, is_tac);
     }
 
     // Status LED color shared by pill & HUD card
@@ -1321,9 +1409,11 @@ void render_hud(IDXGISwapChain* sc) {
         push_rect(px + 10.0f, py + 9.0f, 10.0f, 10.0f, lr, lg, lb, 1.0f, sw, sh);
         push_text(px + 28.0f, py + 9.0f, 1.35f, "[F6] CO-OP MENU", 0.96f, 0.97f, 0.91f, 1.0f, sw, sh);
     } else if (show_hud_card) {
-        // Position cleanly below the game's top tactical toolbar (never overlapping icons)
-        float px = 12.0f;
-        float py = is_tac ? ((sh * 0.105f > 56.0f) ? (sh * 0.105f) : 56.0f) : 44.0f;
+        // In tacgame, anchor top-right clear of top toolbar (y<40), right-edge icons (54px),
+        // AND the left-hand Unit Info Panel (x<180)! In opgame, keep top-left.
+        float card_w = (g_cfg.compact_hud && !snap.desync_detected && !show_deploy_bar) ? 492.0f : 564.0f;
+        float px = is_tac ? ((sw - card_w - 56.0f > 190.0f) ? (sw - card_w - 56.0f) : 190.0f) : 12.0f;
+        float py = is_tac ? 48.0f : 44.0f;
         if (g_cfg.compact_hud && !snap.desync_detected && !show_deploy_bar) {
             float pw = 492.0f, ph = 30.0f;
             push_rect(px + 2.0f, py + 2.0f, pw, ph, 0.0f, 0.0f, 0.0f, 0.45f, sw, sh);
@@ -1394,7 +1484,8 @@ void render_hud(IDXGISwapChain* sc) {
                 float bg = snap.local_deploy_ready ? 0.34f : 0.22f;
                 float bb = snap.local_deploy_ready ? 0.16f : 0.10f;
                 push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, br, bg, bb, 0.94f, sw, sh);
-                snprintf(line4, sizeof(line4), "DEPLOY: HOST[%s]  CLIENT[%s]   [F8 %s]",
+                snprintf(line4, sizeof(line4), "DEPLOY (%s): HOST[%s] CLIENT[%s]  [F8 %s]",
+                         snap.is_host ? "ARRANGE TROOPS" : "HOST SETS DEPLOY",
                          host_rdy ? "READY" : "WAIT",
                          client_rdy ? "READY" : "WAIT",
                          snap.local_deploy_ready ? "UNREADY" : "READY UP");

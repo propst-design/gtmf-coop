@@ -26,7 +26,17 @@ namespace rva {
     constexpr size_t    OBJMAN_VT_DT1_LOG         = 0x228; // void (this, const char* msg)
     constexpr size_t    OBJMAN_OFF_DT1_ENABLED    = 0x25DC;
 
+    // basic_game.codelib & basic_input.codelib (smooth native FPS camera & input decoupled from lockstep dt)
+    constexpr uintptr_t BASIC_GAME_CAMERA_TICK    = 0x32740; // stolen = 14 bytes (i_camera::tick(cam, float dt))
+    constexpr uintptr_t BASIC_INPUT_TICK          = 0x05CF0; // stolen = 16 bytes (i_input::tick(inp, float dt))
+
+    // adv_physic.codelib
+    constexpr uintptr_t PHYSIC_HUMAN_VOICE_TICK   = 0x0BC9D0; // stolen = 18 bytes (cosmetic soldier voice barks)
+    constexpr size_t    PHYSIC_HUMAN_OFF_LCG      = 0x4BB0;   // soldier main simulation LCG state0
+
     // adv_game.codelib
+    constexpr uintptr_t GAME_SQUAD_VOICE_TICK     = 0x06F820; // stolen = 15 bytes (cosmetic squad voice banter)
+    constexpr size_t    GAME_DIVISIONS_OFF_LCG    = 0x0308;   // i_divisions main simulation LCG state0
     constexpr uintptr_t GAME_ANIMCH_UPDATE        = 0x10C7A0; // stolen = 16 bytes (zero camera LOD pose period)
     constexpr uintptr_t GAME_AIMAP_THREAD_PROC    = 0x116C70; // _beginthreadex -> 0 forces sync main-thread fallback
     constexpr uintptr_t GAME_PATH_THREAD_ENTRY    = 0x169270; // captures PathManager* + thread ID for lockstep barrier
@@ -43,6 +53,7 @@ namespace rva {
     constexpr uintptr_t INTERF_DO_END_PLACEMENT   = 0x154F0; // stolen = 16 bytes
     constexpr uintptr_t INTERF_DO_START_BATTLE    = 0x15580; // stolen = 16 bytes
     constexpr uintptr_t INTERF_FRAME_UPDATE       = 0x545B0; // stolen = 18 bytes (guaranteed Frame-1 capture)
+    constexpr uintptr_t INTERF_MAPEFF_TICK        = 0x5F090; // stolen = 15 bytes (i_mapeff::tick(map, float dt))
 
     constexpr size_t    INTERF_OFF_CAMERA         = 0x1F8; // i_camera*  (vt[0x28]=eye_pos, vt[0x90]=view_proj 4x4)
     constexpr size_t    INTERF_OFF_MAPEFF         = 0x258; // i_mapeff*  (vt[0x20]=is_2d_map_open)
@@ -88,5 +99,6 @@ void set_game_hwnd(void* hwnd);
 void* get_real_foreground_window();
 bool is_split_window_mode();
 bool get_diegetic_scene(DiegeticScene& out);
+bool is_battle_phase_started();
 
 } // namespace gtmf::engine

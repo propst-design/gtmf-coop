@@ -1,6 +1,7 @@
 #include "engine_hooks.h"
 #include "lockstep.h"
 #include "overlay.h"
+#include "plugin_host.h"
 #include "../common/hook.h"
 #include "../common/log.h"
 #include <windows.h>
@@ -131,6 +132,25 @@ hook::InlineHook g_hk_end_placement;
 hook::InlineHook g_hk_start_battle;
 hook::InlineHook g_hk_interf_update;
 hook::InlineHook g_hk_animch_update;
+hook::InlineHook g_hk_camera_tick;
+hook::InlineHook g_hk_mapeff_tick;
+hook::InlineHook g_hk_input_tick;
+hook::InlineHook g_hk_human_voice_tick;
+hook::InlineHook g_hk_squad_voice_tick;
+
+// Per-soldier local cosmetic RNG for adv_physic!0x0BC9D0 (soldier voice barks) so audio
+// culling / focus / camera distance / WAV duration never mutates the simulation LCG (+0x4BB0)!
+SRWLOCK g_voice_lcg_lock = SRWLOCK_INIT;
+std::unordered_map<uintptr_t, uint32_t> g_voice_lcg_map;
+// Local cosmetic RNG for adv_game!0x06F820 (squad voice banter) so camera-distance audio gating
+// (i_audioman->vt[0xC0]) never mutates i_divisions's simulation LCG (+0x0308)!
+uint32_t g_squad_voice_lcg = 0;
+bool     g_squad_voice_lcg_init = false;
+
+// Smooth native-FPS wall-clock dt for camera, 2D map, and mouse/input (decoupled from lockstep sim dt!)
+std::atomic<float>    g_real_render_dt{0.016667f};
+std::atomic<bool>     g_battle_phase_started{false};
+std::atomic<uint32_t> g_battle_seed_cached{0};
 
 HANDLE g_tacplc_mutex = nullptr;
 struct ScopedTacPlcLock {
@@ -189,6 +209,7 @@ using SerializePhase_t = void(__fastcall*)(void* intereff, uint8_t is_end_placem
 using PhaseFn_t        = uint8_t(__fastcall*)(void* intereff);
 using InterfUpdate_t   = void(__fastcall*)(void* intereff, float dt);
 using AnimchUpdate_t   = void(__fastcall*)(void* animch, float dt);
+using FloatTick_t      = void(__fastcall*)(void* self, float dt);
 
 // Thread-local capture/replay guards (sim runs on main thread)
 thread_local bool     tl_capturing_order   = false;
@@ -218,6 +239,9 @@ bool           g_alt_lmb_prev = false;
 bool           g_alt_rmb_prev = false;
 bool           g_alt_mid_prev = false;
 bool           g_alt_t_prev   = false;
+double         g_sp_last_sim_time = -1.0;
+uint32_t       g_sp_pending_phys_ms = 0;
+thread_local uint32_t tl_coop_plugin_ms = 0;
 bool           g_diag_logged_cam = false;
 
 // SEH-guarded plain-C engine readers (zero C++ unwind objects inside __try!)
@@ -494,7 +518,7 @@ static HWND get_real_fg_hwnd();
 
 static void update_diegetic_coop_scene(void* intereff, HWND hwnd) {
     auto& ls = coop::LockstepManager::instance();
-    if (!ls.is_lockstep_active()) return;
+    bool lockstep_on = ls.is_lockstep_active();
 
     float vp[16] = {}, eye[3] = {};
     bool map_open = false;
@@ -505,6 +529,24 @@ static void update_diegetic_coop_scene(void* intereff, HWND hwnd) {
     float look[3] = {eye[0], eye[1], eye[2]};
     if (has_inv) {
         raycast_ndc_to_terrain(intereff, vp, inv_vp, eye, 0.0f, 0.0f, look);
+    }
+
+    // Notify attached gameplay plugins (e.g. gtmf-trench-dig) on main UI/sim thread
+    bool win_focused = (hwnd && get_real_fg_hwnd() == hwnd);
+    plugin_host::notify_frame_update(intereff, g_battle_phase_started.load(), lockstep_on,
+                                     overlay::is_menu_open(), win_focused);
+
+    if (!lockstep_on) {
+        // Offline Single-Player: publish camera view_proj only (for attached plugin 3D overlays)
+        DiegeticScene scene;
+        scene.valid = true;
+        scene.local_map_open = map_open;
+        memcpy(scene.view_proj, vp, sizeof(vp));
+        memcpy(scene.local_eye, eye, sizeof(eye));
+        memcpy(scene.local_look, look, sizeof(look));
+        std::lock_guard<std::mutex> lk(g_diegetic_mtx);
+        g_diegetic_scene = std::move(scene);
+        return;
     }
 
     uint32_t sel_handles[proto::MAX_SYNC_HANDLES] = {};
@@ -936,6 +978,22 @@ BOOL WINAPI Detour_MainGetKeyboardState(PBYTE lpKeyState) {
     return g_orig_MainGetKeyboardState ? g_orig_MainGetKeyboardState(lpKeyState) : ::GetKeyboardState(lpKeyState);
 }
 
+GetAsyncKeyState_t      g_orig_BasicGameGetAsyncKeyState = nullptr;
+GetKeyboardState_t      g_orig_BasicGameGetKeyboardState = nullptr;
+
+SHORT WINAPI Detour_BasicGameGetAsyncKeyState(int vKey) {
+    if (!is_game_focused() || overlay::is_menu_open() || is_alt_ping_mouse_key(vKey)) return 0;
+    return g_orig_BasicGameGetAsyncKeyState ? g_orig_BasicGameGetAsyncKeyState(vKey) : ::GetAsyncKeyState(vKey);
+}
+
+BOOL WINAPI Detour_BasicGameGetKeyboardState(PBYTE lpKeyState) {
+    if (!is_game_focused() || overlay::is_menu_open()) {
+        if (lpKeyState) memset(lpKeyState, 0, 256);
+        return TRUE;
+    }
+    return g_orig_BasicGameGetKeyboardState ? g_orig_BasicGameGetKeyboardState(lpKeyState) : ::GetKeyboardState(lpKeyState);
+}
+
 BOOL WINAPI Detour_InputClipCursor(const RECT* lpRect) {
     // Never trap the cursor in 1-PC split-window mode, while Co-op menu is open, or when unfocused!
     if (g_has_winpos.load() || overlay::is_menu_open()) return TRUE;
@@ -1273,10 +1331,30 @@ uint32_t __fastcall Detour_ObjmanSimTickMark(void* objman, uint8_t is_begin, dou
     if (objman) {
         *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(objman) + rva::OBJMAN_OFF_DT1_ENABLED) = 1;
     }
+    // Tick attached plugins INSIDE the official DT1 sim tick window (before SimTickMark(false))
+    // so any engine PRNGs touched by plugins stay 100% inside the tick hash!
+    if (!is_begin && g_intereff && tl_coop_plugin_ms > 0) {
+        uint32_t dt_ms = tl_coop_plugin_ms;
+        tl_coop_plugin_ms = 0;
+        plugin_host::notify_sim_tick(g_intereff, dt_ms, true);
+    }
     uint32_t ret = g_orig_sim_tick_mark(objman, is_begin, sim_time);
     if (!is_begin) {
         tl_last_dt1_hash = ret;
         tl_got_dt1_hash = true;
+        // Track exact simulation time delta in offline Single-Player for pause/speed-accurate trench digging
+        if (!g_outer_lockstep_armed.load() && sim_time > 0.0) {
+            if (sim_time > 0.05) {
+                g_battle_phase_started.store(true);
+            }
+            if (g_sp_last_sim_time >= 0.0 && sim_time > g_sp_last_sim_time) {
+                double d_ms = (sim_time - g_sp_last_sim_time) * 1000.0;
+                if (d_ms > 0.0 && d_ms < 2000.0) {
+                    g_sp_pending_phys_ms += static_cast<uint32_t>(d_ms + 0.5);
+                }
+            }
+            g_sp_last_sim_time = sim_time;
+        }
     }
     return ret;
 }
@@ -1438,6 +1516,7 @@ void __fastcall Detour_SetBattleSeed(void* objman, uint32_t seed) {
         LOG_INFO("DT1 SetBattleSeed observed: 0x%08X (objman=%p)", seed, objman);
     }
     coop::LockstepManager::instance().on_battle_seed_observed(seed);
+    g_battle_seed_cached.store(seed);
     g_det_rand_state.store(seed ^ 0x9E3779B9u);
     arm_outer_lockstep_if_ready();
     auto orig = reinterpret_cast<SetBattleSeed_t>(g_hk_set_seed.trampoline);
@@ -1465,9 +1544,66 @@ struct GenSnapEntry {
 };
 struct TurnGenSnap {
     uint32_t turn_id = 0xFFFFFFFFu;
+    uint32_t path_passes = 0;
     std::vector<GenSnapEntry> entries;
 };
 TurnGenSnap g_gen_ring[8];
+
+using HumanVoiceTick_t = void(__fastcall*)(void* hum);
+
+void __fastcall Detour_HumanVoiceTick(void* hum) {
+    auto orig = reinterpret_cast<HumanVoiceTick_t>(g_hk_human_voice_tick.trampoline);
+    if (!hum || !coop::LockstepManager::instance().is_lockstep_active()) {
+        orig(hum);
+        return;
+    }
+    auto* lcg_ptr = reinterpret_cast<uint32_t*>(
+        reinterpret_cast<uintptr_t>(hum) + rva::PHYSIC_HUMAN_OFF_LCG);
+    const uint32_t saved_sim_lcg = *lcg_ptr;
+    const uintptr_t key = reinterpret_cast<uintptr_t>(hum);
+
+    uint32_t voice_lcg = 0;
+    AcquireSRWLockExclusive(&g_voice_lcg_lock);
+    if (g_voice_lcg_map.size() > 8192) g_voice_lcg_map.clear();
+    auto it = g_voice_lcg_map.find(key);
+    if (it != g_voice_lcg_map.end()) {
+        voice_lcg = it->second;
+    } else {
+        voice_lcg = saved_sim_lcg ^ 0x9E3779B9u;
+        g_voice_lcg_map.emplace(key, voice_lcg);
+    }
+    ReleaseSRWLockExclusive(&g_voice_lcg_lock);
+
+    *lcg_ptr = voice_lcg;
+    orig(hum);
+    const uint32_t next_voice_lcg = *lcg_ptr;
+    *lcg_ptr = saved_sim_lcg;
+
+    AcquireSRWLockExclusive(&g_voice_lcg_lock);
+    g_voice_lcg_map[key] = next_voice_lcg;
+    ReleaseSRWLockExclusive(&g_voice_lcg_lock);
+}
+
+using SquadVoiceTick_t = void(__fastcall*)(void* divs, void* squad, float sim_dt);
+
+void __fastcall Detour_SquadVoiceTick(void* divs, void* squad, float sim_dt) {
+    auto orig = reinterpret_cast<SquadVoiceTick_t>(g_hk_squad_voice_tick.trampoline);
+    if (!divs || !coop::LockstepManager::instance().is_lockstep_active()) {
+        orig(divs, squad, sim_dt);
+        return;
+    }
+    auto* lcg_ptr = reinterpret_cast<uint32_t*>(
+        reinterpret_cast<uintptr_t>(divs) + rva::GAME_DIVISIONS_OFF_LCG);
+    const uint32_t saved_sim_lcg = *lcg_ptr;
+    if (!g_squad_voice_lcg_init) {
+        g_squad_voice_lcg = saved_sim_lcg ^ 0xA5A55A5Au;
+        g_squad_voice_lcg_init = true;
+    }
+    *lcg_ptr = g_squad_voice_lcg;
+    orig(divs, squad, sim_dt);
+    g_squad_voice_lcg = *lcg_ptr;
+    *lcg_ptr = saved_sim_lcg;
+}
 
 void capture_dt1_ring(void* objman, uint32_t turn_id) {
     if (!objman) return;
@@ -1475,6 +1611,7 @@ void capture_dt1_ring(void* objman, uint32_t turn_id) {
     if (!head) return;
     auto& slot = g_gen_ring[turn_id & 7u];
     slot.turn_id = turn_id;
+    slot.path_passes = g_path_pass_count.load();
     slot.entries.clear();
     RndTreeNode* cur = head->left;
     int count = 0;
@@ -1504,7 +1641,7 @@ void dump_dt1_ring_turn(uint32_t turn_id) {
         LOG_WARN("DT1 ring does not contain turn %u (has %u)", turn_id, slot.turn_id);
         return;
     }
-    LOG_INFO("=== DT1 EXACT RING DUMP turn=%u (%zu gens) ===", turn_id, slot.entries.size());
+    LOG_INFO("=== DT1 EXACT RING DUMP turn=%u pp=%u (%zu gens) ===", turn_id, slot.path_passes, slot.entries.size());
     for (size_t i = 0; i < slot.entries.size(); ++i) {
         const auto& e = slot.entries[i];
         LOG_INFO("  RGEN[%04zu] %-32s code=%08X s0=%08X", i, e.name, e.code, e.state0);
@@ -1537,6 +1674,23 @@ void dump_dt1_generators(void* objman, uint32_t turn_id) {
 }
 
 uint8_t __fastcall Detour_ReadTrackFrame(uint8_t* ts, void* timer) {
+    // Measure real wall-clock render frame dt via raw QPC so camera/2D-map/input stay buttery-smooth 60-144 FPS
+    // even while the lockstep simulation steps at 20 Hz, pauses, or waits on WAN packets!
+    {
+        static LARGE_INTEGER s_qpc_freq = []() { LARGE_INTEGER f{}; ::QueryPerformanceFrequency(&f); return f; }();
+        static LARGE_INTEGER s_last_qpc{};
+        LARGE_INTEGER now_qpc{};
+        ::QueryPerformanceCounter(&now_qpc);
+        if (s_last_qpc.QuadPart != 0 && s_qpc_freq.QuadPart > 0) {
+            double dt_sec = static_cast<double>(now_qpc.QuadPart - s_last_qpc.QuadPart) /
+                            static_cast<double>(s_qpc_freq.QuadPart);
+            if (dt_sec < 0.0005) dt_sec = 0.0005;
+            if (dt_sec > 0.05)   dt_sec = 0.05;
+            g_real_render_dt.store(static_cast<float>(dt_sec));
+        }
+        s_last_qpc = now_qpc;
+    }
+
     if (!g_outer_lockstep_armed.load()) {
         auto orig = reinterpret_cast<ReadTrackFrame_t>(g_hk_read_track_frame.trampoline);
         return orig(ts, timer);
@@ -1638,9 +1792,18 @@ void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
     arm_outer_lockstep_if_ready();
     auto& ls = coop::LockstepManager::instance();
     if (!g_outer_lockstep_armed.load()) {
-        // Offline / Single-Player mode: completely untouched (+ passive DT1 diagnostics)
+        // Offline / Single-Player mode: completely untouched (+ passive DT1 diagnostics & SP trench dig ticks)
         tl_got_dt1_hash = false;
         orig(ct, real_dt, arg3);
+        if (g_intereff) {
+            if (g_sp_pending_phys_ms > 0) {
+                uint32_t dt_ms = g_sp_pending_phys_ms;
+                g_sp_pending_phys_ms = 0;
+                plugin_host::notify_sim_tick(g_intereff, dt_ms, false);
+            } else {
+                plugin_host::notify_sim_tick(g_intereff, 0, false);
+            }
+        }
         if (tl_got_dt1_hash) {
             ls.on_sp_diag_tick(tl_last_dt1_hash);
         }
@@ -1675,6 +1838,9 @@ void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
     if (g_adv_interf && g_intereff && !g_pending_turn.events.empty()) {
         auto replay_fn = reinterpret_cast<ReplayEvent_t>(g_adv_interf + rva::INTERF_REPLAY_EVENT);
         for (const auto& ev : g_pending_turn.events) {
+            if (plugin_host::dispatch_committed_event(g_intereff, ev.data(), static_cast<uint32_t>(ev.size()))) {
+                continue;
+            }
             if (ev.size() >= 8) {
                 uint32_t kind = 0;
                 memcpy(&kind, ev.data(), 4);
@@ -1689,9 +1855,21 @@ void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
                 uint32_t kind = 0;
                 if (ev.size() >= 4) memcpy(&kind, ev.data(), 4);
                 if (kind == 2) {
+                    uint32_t sub = 0;
+                    if (ev.size() >= 8) memcpy(&sub, ev.data() + 4, 4);
                     ScopedTacPlcLock plc_lock;
-                    LOG_INFO("Replaying DT3d phase/placement event (%zu bytes) on turn %u", ev.size(), g_pending_turn.turn_id);
+                    LOG_INFO("Replaying DT3d phase/placement event (sub=%u, %zu bytes) on turn %u",
+                             sub, ev.size(), g_pending_turn.turn_id);
                     replay_fn(g_intereff, ev.data(), static_cast<uint32_t>(ev.size()));
+                    if (sub == 1) {
+                        // Deployment finalized & tac_plc + DT1 RNGs restored identically on both peers!
+                        g_det_rand_state.store(g_battle_seed_cached.load() ^ 0x517CC1B7u);
+                    } else if (sub == 2) {
+                        g_det_rand_state.store(g_battle_seed_cached.load() ^ 0x517CC1B7u);
+                        g_battle_phase_started.store(true);
+                        LOG_INFO("Battle Phase active (turn=%u) -> full per-turn DT1 desync checking armed!",
+                                 g_pending_turn.turn_id);
+                    }
                 } else {
                     replay_fn(g_intereff, ev.data(), static_cast<uint32_t>(ev.size()));
                 }
@@ -1701,7 +1879,15 @@ void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
 
     // 3. Step the exact TickSlice already placed in TrackState by Detour_ReadTrackFrame!
     tl_got_dt1_hash = false;
+    tl_coop_plugin_ms = (!g_pending_turn.paused && g_active_slice.phys_ms > 0) ? g_active_slice.phys_ms : 0u;
     orig(ct, g_active_slice.visual_dt, arg3);
+
+    // Fallback if SimTickMark(false) did not run on this slice (e.g. deployment phase)
+    if (tl_coop_plugin_ms > 0 && g_intereff) {
+        uint32_t dt_ms = tl_coop_plugin_ms;
+        tl_coop_plugin_ms = 0;
+        plugin_host::notify_sim_tick(g_intereff, dt_ms, true);
+    }
 
     // 3b. Wait for any async terrain/trench/crater rebuild on i_orender ([intereff+0x210]->vt[0x70])
     // BEFORE stepping Path thread or starting the next turn, so terrain heightmap & trench geometry
@@ -1751,7 +1937,10 @@ void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
 
     uint32_t sim_ms = g_sim_time_ms.fetch_add(g_active_slice.phys_ms) + g_active_slice.phys_ms;
     uint32_t dt1_hash = tl_got_dt1_hash ? tl_last_dt1_hash : 0;
-    ls.on_turn_executed(g_pending_turn.turn_id, dt1_hash, sim_ms);
+    // During Deployment Phase, Host arranges troops freely (e.g. auto-deploy, dragging squads);
+    // End Placement (DT3d sub=1) syncs the complete tac_plc + restores all 93 DT1 RNG states on both peers.
+    uint32_t report_hash = g_battle_phase_started.load() ? dt1_hash : 0u;
+    ls.on_turn_executed(g_pending_turn.turn_id, report_hash, sim_ms);
 
     static uint16_t s_prev_spd = 100;
     static bool s_prev_pau = false;
@@ -1825,6 +2014,30 @@ void __fastcall Detour_IssueBgOrder(void* intereff) {
         return;
     }
     orig(intereff);
+}
+
+void __fastcall Detour_CameraTick(void* cam, float dt) {
+    if (g_outer_lockstep_armed.load()) {
+        dt = g_real_render_dt.load();
+    }
+    auto orig = reinterpret_cast<FloatTick_t>(g_hk_camera_tick.trampoline);
+    orig(cam, dt);
+}
+
+void __fastcall Detour_MapeffTick(void* mapeff, float dt) {
+    if (g_outer_lockstep_armed.load()) {
+        dt = g_real_render_dt.load();
+    }
+    auto orig = reinterpret_cast<FloatTick_t>(g_hk_mapeff_tick.trampoline);
+    orig(mapeff, dt);
+}
+
+void __fastcall Detour_InputTick(void* inp, float dt) {
+    if (g_outer_lockstep_armed.load()) {
+        dt = g_real_render_dt.load();
+    }
+    auto orig = reinterpret_cast<FloatTick_t>(g_hk_input_tick.trampoline);
+    orig(inp, dt);
 }
 
 void __fastcall Detour_AnimchUpdate(void* animch, float dt) {
@@ -1938,7 +2151,11 @@ uint8_t __fastcall Detour_DoStartBattle(void* intereff) {
         return 0;
     }
     auto orig = reinterpret_cast<PhaseFn_t>(g_hk_start_battle.trampoline);
-    return orig(intereff);
+    uint8_t r = orig(intereff);
+    if (r) {
+        g_battle_phase_started.store(true);
+    }
+    return r;
 }
 
 // =========================================================================
@@ -2026,6 +2243,7 @@ bool install_all_hooks(bool& out_is_tacgame) {
     g_base_main  = reinterpret_cast<uintptr_t>(h_main);
     g_adv_interf = reinterpret_cast<uintptr_t>(h_interf);
     g_adv_game   = reinterpret_cast<uintptr_t>(h_game);
+    plugin_host::notify_battle_init(g_adv_game);
 
     out_is_tacgame = (h_interf != nullptr);
     init_winpos_from_env(out_is_tacgame);
@@ -2104,6 +2322,11 @@ bool install_all_hooks(bool& out_is_tacgame) {
         hook_iat_entry(h_physic, "MSVCP140.dll", "_Query_perf_counter",
                        reinterpret_cast<void*>(&Detour_AdvPhysicMsvcpQpc),
                        reinterpret_cast<void**>(&g_orig_AdvPhysicMsvcpQpc));
+        g_adv_physic = reinterpret_cast<uintptr_t>(h_physic);
+        ok &= hook::install_inline(
+            g_hk_human_voice_tick,
+            reinterpret_cast<void*>(g_adv_physic + rva::PHYSIC_HUMAN_VOICE_TICK),
+            reinterpret_cast<void*>(&Detour_HumanVoiceTick), 18);
     }
     if (h_bgame && out_is_tacgame) {
         hook_iat_entry(h_bgame, "KERNEL32.dll", "QueryPerformanceCounter",
@@ -2115,6 +2338,16 @@ bool install_all_hooks(bool& out_is_tacgame) {
         hook_iat_entry(h_bgame, "api-ms-win-crt-utility-l1-1-0.dll", "rand",
                        reinterpret_cast<void*>(&Detour_BasicGameRand),
                        reinterpret_cast<void**>(&g_orig_BasicGameRand));
+        hook_iat_entry(h_bgame, "USER32.dll", "GetAsyncKeyState",
+                       reinterpret_cast<void*>(&Detour_BasicGameGetAsyncKeyState),
+                       reinterpret_cast<void**>(&g_orig_BasicGameGetAsyncKeyState));
+        hook_iat_entry(h_bgame, "USER32.dll", "GetKeyboardState",
+                       reinterpret_cast<void*>(&Detour_BasicGameGetKeyboardState),
+                       reinterpret_cast<void**>(&g_orig_BasicGameGetKeyboardState));
+        ok &= hook::install_inline(
+            g_hk_camera_tick,
+            reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(h_bgame) + rva::BASIC_GAME_CAMERA_TICK),
+            reinterpret_cast<void*>(&Detour_CameraTick), 14);
     }
     if (h_bphysic && out_is_tacgame) {
         hook_iat_entry(h_bphysic, "KERNEL32.dll", "QueryPerformanceCounter",
@@ -2138,6 +2371,10 @@ bool install_all_hooks(bool& out_is_tacgame) {
             g_hk_animch_update,
             reinterpret_cast<void*>(g_adv_game + rva::GAME_ANIMCH_UPDATE),
             reinterpret_cast<void*>(&Detour_AnimchUpdate), 16);
+        ok &= hook::install_inline(
+            g_hk_squad_voice_tick,
+            reinterpret_cast<void*>(g_adv_game + rva::GAME_SQUAD_VOICE_TICK),
+            reinterpret_cast<void*>(&Detour_SquadVoiceTick), 15);
     }
     if (h_main && out_is_tacgame) {
         ok &= hook::install_inline(
@@ -2150,6 +2387,12 @@ bool install_all_hooks(bool& out_is_tacgame) {
             reinterpret_cast<void*>(&Detour_ReadTrackFrame), 16);
     }
     if (h_interf) {
+        hook_iat_entry(h_interf, "KERNEL32.dll", "QueryPerformanceCounter",
+                       reinterpret_cast<void*>(&Detour_AdvInterfQPC),
+                       reinterpret_cast<void**>(&g_orig_AdvInterfQPC));
+        hook_iat_entry(h_interf, "MSVCP140.dll", "_Query_perf_counter",
+                       reinterpret_cast<void*>(&Detour_AdvInterfMsvcpQpc),
+                       reinterpret_cast<void**>(&g_orig_AdvInterfMsvcpQpc));
         hook_iat_entry(h_interf, "api-ms-win-crt-utility-l1-1-0.dll", "rand",
                        reinterpret_cast<void*>(&Detour_AdvInterfRand),
                        reinterpret_cast<void**>(&g_orig_AdvInterfRand));
@@ -2173,6 +2416,10 @@ bool install_all_hooks(bool& out_is_tacgame) {
             g_hk_interf_update,
             reinterpret_cast<void*>(g_adv_interf + rva::INTERF_FRAME_UPDATE),
             reinterpret_cast<void*>(&Detour_InterfUpdate), 18);
+        ok &= hook::install_inline(
+            g_hk_mapeff_tick,
+            reinterpret_cast<void*>(g_adv_interf + rva::INTERF_MAPEFF_TICK),
+            reinterpret_cast<void*>(&Detour_MapeffTick), 15);
     }
 
     LOG_INFO("Engine hooks install result: %s", ok ? "ALL OK" : "PARTIAL/FAILED");
@@ -2191,6 +2438,15 @@ void remove_all_hooks() {
         *reinterpret_cast<uint8_t*>(ts + 0x04)  = 0;
     }
     remove_physic_ptrhash_patches();
+    hook::remove_inline(g_hk_squad_voice_tick);
+    g_squad_voice_lcg_init = false;
+    hook::remove_inline(g_hk_human_voice_tick);
+    AcquireSRWLockExclusive(&g_voice_lcg_lock);
+    g_voice_lcg_map.clear();
+    ReleaseSRWLockExclusive(&g_voice_lcg_lock);
+    hook::remove_inline(g_hk_input_tick);
+    hook::remove_inline(g_hk_mapeff_tick);
+    hook::remove_inline(g_hk_camera_tick);
     hook::remove_inline(g_hk_animch_update);
     hook::remove_inline(g_hk_interf_update);
     hook::remove_inline(g_hk_start_battle);
@@ -2241,7 +2497,13 @@ void ensure_late_module_hooks() {
                 hook_iat_entry(h_inp, "USER32.dll", "GetRawInputBuffer",
                                reinterpret_cast<void*>(&Detour_InputGetRawInputBuffer),
                                reinterpret_cast<void**>(&g_orig_InputGetRawInputBuf));
-                LOG_INFO("Hooked basic_input.codelib focus-gated input & ClipCursor IAT");
+                if (g_is_tacgame.load()) {
+                    hook::install_inline(
+                        g_hk_input_tick,
+                        reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(h_inp) + rva::BASIC_INPUT_TICK),
+                        reinterpret_cast<void*>(&Detour_InputTick), 16);
+                }
+                LOG_INFO("Hooked basic_input.codelib focus-gated input, ClipCursor & smooth dt");
             }
         }
     }
@@ -2264,6 +2526,10 @@ bool get_diegetic_scene(DiegeticScene& out) {
     if (!g_diegetic_scene.valid) return false;
     out = g_diegetic_scene;
     return true;
+}
+
+bool is_battle_phase_started() {
+    return g_battle_phase_started.load();
 }
 
 void poll_background_actions() {
