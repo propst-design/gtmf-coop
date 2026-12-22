@@ -1,5 +1,7 @@
 # Graviteam Tactics: Mius-Front — 2-Player Co-op Mod
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Non-invasive 2-player deterministic lockstep Co-op (same side vs. AI) for **Graviteam Tactics: Mius-Front** supporting both **Quick Battle (Skirmish)** and **Campaign Co-op** (`opgame -> tacgame -> opgame`) over LAN or WAN — with a built-in **In-Game Co-op Control Menu (`F6`)** and **Diegetic Tactical Markers**.
 
 Zero vanilla game files are permanently modified. Single-Player works completely normally when offline.
@@ -85,3 +87,9 @@ Automatically managed by the in-game `F6` menu (stored in the game root next to 
   - **[gtmf-trench-dig](https://github.com/propst-design/gtmf-trench-dig)** — Mid-battle 2-stage infantry trench digging (`Alt+D`), automatically attaches to `gtmf-coop`'s plugin host ABI for deterministic lockstep co-op sync (and also works standalone in Single-Player!).
   - **[gtmf-tiger2](https://github.com/propst-design/gtmf-tiger2)** — Playable **Pz.Kpfw. VI Ausf. B "Tiger II"** heavy tank addon (works in Single-Player and Co-op when installed on both PCs).
 - **Clean Uninstall**: Run **`uninstall_coop.bat`** (or `gtmf_coop\uninstall.bat`) or simply delete `dinput8.dll`, `gtmf_coop_bridge.exe`, and `gtmf_coop.ini` from your game folder.
+
+---
+
+## License
+
+This project is open source under the [MIT License](LICENSE). Community mod, not affiliated with Graviteam.
