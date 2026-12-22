@@ -69,7 +69,10 @@ struct HudSnapshot {
     bool     peer_deploy_ready = false;
     bool     battle_started = false;
     bool     desync_detected = false;
+    bool     version_mismatch = false;
+    bool     mods_mismatch = false;
     uint32_t rtt_ms = 0;
+    uint32_t effective_delay = proto::DEFAULT_INPUT_DELAY_TURNS;
     uint32_t current_turn = 0;
     uint32_t battle_seed = 0;
     uint32_t last_dt1_hash = 0;
@@ -91,6 +94,7 @@ public:
     void shutdown();
 
     bool is_lockstep_active() const { return m_lockstep_active.load(); }
+    bool has_lockstep_ever_activated() const { return m_lockstep_ever_activated.load(); }
     bool is_host() const { return m_is_host.load(); }
     int  slot() const { return m_slot; }
     bool is_tacgame() const { return m_is_tacgame; }
@@ -139,6 +143,7 @@ private:
     bool m_is_tacgame = false;
 
     std::atomic<bool> m_lockstep_active{false};
+    std::atomic<bool> m_lockstep_ever_activated{false};
     std::atomic<bool> m_is_host{true};
     std::atomic<bool> m_has_synced_seed{false};
     std::atomic<uint32_t> m_synced_seed{0};

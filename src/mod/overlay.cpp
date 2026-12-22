@@ -111,7 +111,7 @@ struct MenuConfig {
     std::string player_name = "Player";
     std::string host_ip     = "127.0.0.1";
     std::string port_str    = "27055";
-    int         input_delay = 2;
+    int         input_delay = 4;
     bool        show_peer_view    = true;
     bool        show_pings        = true;
     bool        show_unit_markers = true;
@@ -159,8 +159,8 @@ void load_menu_config() {
     g_cfg.host_ip = buf;
     GetPrivateProfileStringA("coop", "port", "27055", buf, sizeof(buf), ".\\gtmf_coop.ini");
     g_cfg.port_str = buf;
-    g_cfg.input_delay       = GetPrivateProfileIntA("coop", "input_delay", 2, ".\\gtmf_coop.ini");
-    if (g_cfg.input_delay < 1 || g_cfg.input_delay > 12) g_cfg.input_delay = 2;
+    g_cfg.input_delay       = GetPrivateProfileIntA("coop", "input_delay", 4, ".\\gtmf_coop.ini");
+    if (g_cfg.input_delay < 1 || g_cfg.input_delay > 12) g_cfg.input_delay = 4;
     g_cfg.show_peer_view    = GetPrivateProfileIntA("ui", "show_peer_view", 1, ".\\gtmf_coop.ini") != 0;
     g_cfg.show_pings        = GetPrivateProfileIntA("ui", "show_pings", 1, ".\\gtmf_coop.ini") != 0;
     g_cfg.show_unit_markers = GetPrivateProfileIntA("ui", "show_unit_markers", 1, ".\\gtmf_coop.ini") != 0;
@@ -1089,7 +1089,7 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
 
         // Delay Presets
         float r3y = cy + 196.0f;
-        push_text(cx, r3y - 15.0f, 1.15f, "LOCKSTEP INPUT DELAY (HIGHER = SMOOTHER ON WAN)", 0.72f, 0.78f, 0.66f, a, sw, sh);
+        push_text(cx, r3y - 15.0f, 1.15f, "LOCKSTEP INPUT DELAY (HOST SETTING AUTO-SYNCS TO CLIENT)", 0.72f, 0.78f, 0.66f, a, sw, sh);
         float dw = (cw - 16.0f) / 3.0f;
         if (ui_button(cx, r3y, dw, 32.0f, "2: LAN / 1-PC (100ms)", 1.18f,
                       0.94f, 0.76f, 0.28f, g_cfg.input_delay == 2, false, a, sw, sh)) {
@@ -1225,12 +1225,23 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
         }
 
         // Sync Banner
-        if (snap.desync_detected) {
+        if (snap.version_mismatch) {
+            push_rect(cx, bny, cw, 44.0f, 0.50f, 0.08f, 0.08f, 0.96f * a, sw, sh);
+            push_text_centered(cx, bny, cw, 44.0f, 1.25f,
+                               "CO-OP VERSION MISMATCH -- UPDATE BOTH PCS!",
+                               1.0f, 0.92f, 0.92f, a, sw, sh);
+        } else if (snap.desync_detected) {
             push_rect(cx, bny, cw, 44.0f, 0.46f, 0.08f, 0.08f, 0.94f * a, sw, sh);
             char ds[128];
             snprintf(ds, sizeof(ds), "DESYNC AT TURN %u  |  HOST:%08X  CLIENT:%08X",
                      snap.desync_turn, snap.desync_host_hash, snap.desync_client_hash);
             push_text_centered(cx, bny, cw, 44.0f, 1.30f, ds, 1.0f, 0.92f, 0.92f, a, sw, sh);
+        } else if (snap.mods_mismatch) {
+            push_rect(cx, bny, cw, 44.0f, 0.42f, 0.24f, 0.05f, 0.94f * a, sw, sh);
+            push_border(cx, bny, cw, 44.0f, 1.0f, 0.92f, 0.66f, 0.20f, 0.90f * a, sw, sh);
+            push_text_centered(cx, bny, cw, 44.0f, 1.20f,
+                               "MOD/DLC MISMATCH -- MATCH INSTALLED MODS ON BOTH PCS!",
+                               1.0f, 0.95f, 0.80f, a, sw, sh);
         } else {
             push_rect(cx, bny, cw, 44.0f, 0.07f, 0.14f, 0.09f, 0.88f * a, sw, sh);
             push_border(cx, bny, cw, 44.0f, 1.0f, 0.24f, 0.56f, 0.30f, 0.80f * a, sw, sh);
@@ -1361,7 +1372,8 @@ void render_hud(IDXGISwapChain* sc) {
         return;
     }
 
-    bool show_deploy_bar = snap.lockstep_active && !snap.battle_started && !snap.desync_detected;
+    bool show_warn_bar = snap.version_mismatch || snap.mods_mismatch;
+    bool show_deploy_bar = snap.lockstep_active && !snap.battle_started && !snap.desync_detected && !show_warn_bar;
 
     g_verts.clear();
     g_pill_rect = {};
@@ -1411,10 +1423,10 @@ void render_hud(IDXGISwapChain* sc) {
     } else if (show_hud_card) {
         // In tacgame, anchor top-right clear of top toolbar (y<40), right-edge icons (54px),
         // AND the left-hand Unit Info Panel (x<180)! In opgame, keep top-left.
-        float card_w = (g_cfg.compact_hud && !snap.desync_detected && !show_deploy_bar) ? 492.0f : 564.0f;
+        float card_w = (g_cfg.compact_hud && !snap.desync_detected && !show_deploy_bar && !show_warn_bar) ? 492.0f : 564.0f;
         float px = is_tac ? ((sw - card_w - 56.0f > 190.0f) ? (sw - card_w - 56.0f) : 190.0f) : 12.0f;
         float py = is_tac ? 48.0f : 44.0f;
-        if (g_cfg.compact_hud && !snap.desync_detected && !show_deploy_bar) {
+        if (g_cfg.compact_hud && !snap.desync_detected && !show_deploy_bar && !show_warn_bar) {
             float pw = 492.0f, ph = 30.0f;
             push_rect(px + 2.0f, py + 2.0f, pw, ph, 0.0f, 0.0f, 0.0f, 0.45f, sw, sh);
             push_rect(px, py, pw, ph, 0.07f, 0.09f, 0.08f, 0.88f, sw, sh);
@@ -1438,7 +1450,7 @@ void render_hud(IDXGISwapChain* sc) {
                                0.96f, 0.94f, 0.84f, 1.0f, sw, sh);
         } else {
             float pw = 564.0f;
-            float ph = (snap.desync_detected || show_deploy_bar) ? 102.0f : 76.0f;
+            float ph = (snap.desync_detected || show_deploy_bar || show_warn_bar) ? 102.0f : 76.0f;
 
             // Subtle drop shadow + dark military slate card + olive/brass header accent
             push_rect(px + 3.0f, py + 3.0f, pw, ph, 0.0f, 0.0f, 0.0f, 0.45f, sw, sh);
@@ -1451,9 +1463,9 @@ void render_hud(IDXGISwapChain* sc) {
             snprintf(line1, sizeof(line1), "GTMF CO-OP [%s]  %s",
                      snap.bridge_connected ? (snap.is_host ? "HOST" : "CLIENT") : "SP/OFFLINE",
                      snap.status_line.c_str());
-            snprintf(line2, sizeof(line2), "PEER:%s  RTT:%ums  TURN:%u  SPD:%.1fx %s",
+            snprintf(line2, sizeof(line2), "PEER:%s  RTT:%ums  D:%u  TURN:%u  SPD:%.1fx %s",
                      snap.peer_connected ? (snap.peer_name.empty() ? "LINKED" : snap.peer_name.c_str()) : "NONE",
-                     snap.rtt_ms, snap.current_turn, snap.speed_x100 / 100.0f,
+                     snap.rtt_ms, snap.effective_delay, snap.current_turn, snap.speed_x100 / 100.0f,
                      snap.paused ? "[PAUSED]" : (snap.stalled ? "[SYNCING]" : ""));
             snprintf(line3, sizeof(line3), "SEED:%08X DT1:%08X ORD:%u/%u [F6 MENU F9 HUD F10 PAUSE ALT+CLK PING]",
                      snap.battle_seed, snap.last_dt1_hash, snap.orders_sent, snap.orders_executed);
@@ -1472,11 +1484,17 @@ void render_hud(IDXGISwapChain* sc) {
             push_text_centered(g_pill_rect.x, g_pill_rect.y, g_pill_rect.w, g_pill_rect.h, 1.05f, "F6 MENU",
                                0.96f, 0.94f, 0.84f, 1.0f, sw, sh);
 
-            if (snap.desync_detected) {
+            if (snap.version_mismatch) {
+                push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, 0.58f, 0.08f, 0.08f, 0.96f, sw, sh);
+                push_text(px + 14.0f, py + 77.0f, 1.25f, "CO-OP VERSION MISMATCH -- UPDATE BOTH PCS!", 1.0f, 0.94f, 0.94f, 1.0f, sw, sh);
+            } else if (snap.desync_detected) {
                 push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, 0.58f, 0.08f, 0.08f, 0.96f, sw, sh);
                 snprintf(line4, sizeof(line4), "DESYNC T%u  HOST:%08X  CLIENT:%08X",
                          snap.desync_turn, snap.desync_host_hash, snap.desync_client_hash);
                 push_text(px + 14.0f, py + 77.0f, 1.35f, line4, 1.0f, 0.94f, 0.94f, 1.0f, sw, sh);
+            } else if (snap.mods_mismatch) {
+                push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, 0.48f, 0.28f, 0.06f, 0.96f, sw, sh);
+                push_text(px + 14.0f, py + 77.0f, 1.22f, "MOD/DLC MISMATCH -- MATCH MODS ON BOTH PCS!", 1.0f, 0.95f, 0.82f, 1.0f, sw, sh);
             } else if (show_deploy_bar) {
                 bool host_rdy   = snap.is_host ? snap.local_deploy_ready : snap.peer_deploy_ready;
                 bool client_rdy = snap.is_host ? snap.peer_deploy_ready  : snap.local_deploy_ready;

@@ -268,11 +268,12 @@ void LockstepManager::on_ipc_message(proto::MsgType type, const uint8_t* data, s
         const auto* st = reinterpret_cast<const proto::PeerStatusPayload*>(data);
         m_is_host.store(st->role == 0);
         bool active = (st->peer_connected != 0) && (st->peer_in_tac != 0) && m_is_tacgame;
+        if (active) m_lockstep_ever_activated.store(true);
         bool prev = m_lockstep_active.exchange(active);
         if (active != prev) {
-            LOG_INFO("Lockstep active changed: %d -> %d (role=%s, peer=%s)",
+            LOG_INFO("Lockstep active changed: %d -> %d (role=%s, peer=%s, step=%ums, delay=%u)",
                      prev ? 1 : 0, active ? 1 : 0,
-                     st->role == 0 ? "HOST" : "CLIENT", st->peer_name);
+                     st->role == 0 ? "HOST" : "CLIENT", st->peer_name, st->step_ms, st->input_delay);
         }
         std::lock_guard<std::mutex> lk(m_mtx);
         m_hud.peer_connected = st->peer_connected != 0;
@@ -283,9 +284,14 @@ void LockstepManager::on_ipc_message(proto::MsgType type, const uint8_t* data, s
         m_hud.peer_deploy_ready  = (st->role == 0) ? c_rdy : h_rdy;
         m_hud.battle_started     = (st->deploy_flags & 4u) != 0;
         m_hud.rtt_ms = st->rtt_ms;
+        m_hud.effective_delay = st->input_delay;
+        m_hud.version_mismatch = (st->warn_flags & proto::WARN_VERSION_MISMATCH) != 0;
+        m_hud.mods_mismatch    = (st->warn_flags & proto::WARN_MODS_MISMATCH) != 0;
         m_hud.peer_name = std::string(st->peer_name, strnlen(st->peer_name, sizeof(st->peer_name)));
-        if (active) {
-            m_hud.status_line = "CO-OP LOCKSTEP ACTIVE";
+        if (m_hud.version_mismatch) {
+            m_hud.status_line = "VERSION MISMATCH -- UPDATE BOTH PCS!";
+        } else if (active) {
+            m_hud.status_line = m_hud.mods_mismatch ? "LOCKSTEP ACTIVE (MOD MISMATCH!)" : "CO-OP LOCKSTEP ACTIVE";
         } else if (st->peer_connected) {
             m_hud.status_line = m_is_tacgame ? "Waiting for peer to enter battle..." : "Peer connected (in lobby)";
         } else {

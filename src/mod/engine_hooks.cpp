@@ -33,6 +33,7 @@ uintptr_t g_base_shell  = 0;
 uintptr_t g_base_main   = 0;
 uintptr_t g_adv_interf  = 0;
 uintptr_t g_adv_game    = 0;
+uintptr_t g_basic_game  = 0;
 
 // In-memory patches that replace raw ASLR heap-pointer hashes in adv_physic.codelib
 // with deterministic i_object creation ID ([obj+0x70]) so Host & Client compute identical
@@ -131,7 +132,10 @@ hook::InlineHook g_hk_issue_bg_order;
 hook::InlineHook g_hk_end_placement;
 hook::InlineHook g_hk_start_battle;
 hook::InlineHook g_hk_interf_update;
+hook::InlineHook g_hk_interf_ui_timer;
 hook::InlineHook g_hk_animch_update;
+hook::InlineHook g_hk_hider_tick;
+hook::InlineHook g_hk_cursor_thunk;
 hook::InlineHook g_hk_camera_tick;
 hook::InlineHook g_hk_mapeff_tick;
 hook::InlineHook g_hk_input_tick;
@@ -207,9 +211,10 @@ using SerializeOrder_t = void(__fastcall*)(void* intereff, uint8_t play_snd, voi
 using ReplayEvent_t    = void(__fastcall*)(void* intereff, const void* data, uint32_t size);
 using SerializePhase_t = void(__fastcall*)(void* intereff, uint8_t is_end_placement);
 using PhaseFn_t        = uint8_t(__fastcall*)(void* intereff);
-using InterfUpdate_t   = void(__fastcall*)(void* intereff, float dt);
-using AnimchUpdate_t   = void(__fastcall*)(void* animch, float dt);
-using FloatTick_t      = void(__fastcall*)(void* self, float dt);
+using InterfUpdate_t    = void(__fastcall*)(void* intereff, float dt);
+using InterfUiTimer_t   = void(__fastcall*)(void* intereff, float dt, uint8_t force);
+using AnimchUpdate_t    = void(__fastcall*)(void* animch, float dt);
+using FloatTick_t       = void(__fastcall*)(void* self, float dt);
 
 // Thread-local capture/replay guards (sim runs on main thread)
 thread_local bool     tl_capturing_order   = false;
@@ -1508,10 +1513,20 @@ void __fastcall Detour_SetBattleSeed(void* objman, uint32_t seed) {
         }
     }
     uint32_t synced = 0;
-    if (!coop::LockstepManager::instance().is_host() &&
-        coop::LockstepManager::instance().has_synced_seed(synced)) {
-        LOG_INFO("Client overriding DT1 battle_seed 0x%08X -> Host seed 0x%08X", seed, synced);
-        seed = synced;
+    if (!coop::LockstepManager::instance().is_host() && snap.bridge_connected) {
+        // Wait briefly for Host's BattleSeedSync so Client NEVER races ahead with a mismatched random seed!
+        if (!coop::LockstepManager::instance().has_synced_seed(synced)) {
+            LOG_INFO("Client waiting up to 4s for Host BattleSeedSync before SetBattleSeed...");
+            for (int w = 0; w < 400 && !coop::LockstepManager::instance().has_synced_seed(synced); ++w) {
+                Sleep(10);
+            }
+        }
+        if (coop::LockstepManager::instance().has_synced_seed(synced)) {
+            LOG_INFO("Client overriding DT1 battle_seed 0x%08X -> Host seed 0x%08X", seed, synced);
+            seed = synced;
+        } else {
+            LOG_WARN("Client timed out waiting for Host BattleSeedSync; keeping local seed 0x%08X", seed);
+        }
     } else {
         LOG_INFO("DT1 SetBattleSeed observed: 0x%08X (objman=%p)", seed, objman);
     }
@@ -1782,6 +1797,26 @@ void engage_path_lockstep_barrier() {
     }
 }
 
+void release_path_lockstep_barrier() {
+    if (g_path_lockstep_barrier.exchange(false)) {
+        if (g_path_go_ev) SetEvent(g_path_go_ev);
+        LOG_INFO("Released Path thread lockstep barrier");
+    }
+}
+
+void disarm_outer_lockstep_for_sp() {
+    release_path_lockstep_barrier();
+    if (g_base_main && g_outer_lockstep_armed.exchange(false)) {
+        auto get_ts = reinterpret_cast<GetTrackState_t>(g_base_main + rva::MAIN_GET_TRACK_STATE);
+        uint8_t* ts = get_ts();
+        uintptr_t empty_vec[3] = {0, 0, 0};
+        memcpy(ts + 0x18, empty_vec, sizeof(empty_vec));
+        *reinterpret_cast<uint32_t*>(ts + 0x00) = 0;
+        *reinterpret_cast<uint8_t*>(ts + 0x04)  = 0;
+        LOG_INFO("Disarmed outer DT3 lockstep frame pump -> returned cleanly to Single-Player");
+    }
+}
+
 void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
     auto orig = reinterpret_cast<CtrltimerTick_t>(g_hk_ctrltimer_tick.trampoline);
     ensure_ctrltimer_vt_hooked(ct);
@@ -2016,6 +2051,33 @@ void __fastcall Detour_IssueBgOrder(void* intereff) {
     orig(intereff);
 }
 
+void __fastcall Detour_HiderTick(void* hider, float dt) {
+    if (g_outer_lockstep_armed.load()) {
+        dt = g_real_render_dt.load();
+    }
+    auto orig = reinterpret_cast<FloatTick_t>(g_hk_hider_tick.trampoline);
+    orig(hider, dt);
+}
+
+void __fastcall Detour_CursorTickThunk(void* cursor, const uint8_t* tick_ev) {
+    float dt = 0.0f;
+    if (g_outer_lockstep_armed.load()) {
+        dt = g_real_render_dt.load();
+    } else if (tick_ev) {
+        dt = *reinterpret_cast<const float*>(tick_ev + 0x10);
+    }
+    auto impl = reinterpret_cast<FloatTick_t>(g_basic_game + rva::BASIC_GAME_CURSOR_TICK_IMPL);
+    impl(cursor, dt);
+}
+
+void __fastcall Detour_InterfUiTimerTick(void* intereff, float dt, uint8_t force) {
+    if (g_outer_lockstep_armed.load()) {
+        dt = g_real_render_dt.load();
+    }
+    auto orig = reinterpret_cast<InterfUiTimer_t>(g_hk_interf_ui_timer.trampoline);
+    orig(intereff, dt, force);
+}
+
 void __fastcall Detour_CameraTick(void* cam, float dt) {
     if (g_outer_lockstep_armed.load()) {
         dt = g_real_render_dt.load();
@@ -2079,9 +2141,18 @@ void __fastcall Detour_InterfUpdate(void* intereff, float dt) {
         arm_outer_lockstep_if_ready();
         engage_path_lockstep_barrier();
     }
-    arm_outer_lockstep_if_ready();
-    if (coop::LockstepManager::instance().is_host() &&
-        coop::LockstepManager::instance().consume_pending_start_battle_trigger()) {
+    auto& ls = coop::LockstepManager::instance();
+    auto snap = ls.get_hud_snapshot();
+    if (!snap.bridge_connected && g_outer_lockstep_armed.load()) {
+        // User disconnected Co-op from F6 menu or bridge exited -> unpark PathThread & restore SP clock!
+        disarm_outer_lockstep_for_sp();
+    } else if (g_path_lockstep_barrier.load() && ls.has_lockstep_ever_activated() && !ls.is_lockstep_active()) {
+        // Peer disconnected mid-battle -> immediately unpark PathThread so adv_game never hangs 30s!
+        release_path_lockstep_barrier();
+    } else {
+        arm_outer_lockstep_if_ready();
+    }
+    if (ls.is_host() && ls.consume_pending_start_battle_trigger()) {
         LOG_INFO("Host executing synchronized End Placement + Start Battle trigger");
         ScopedTacPlcLock plc_lock;
         auto ser_phase = reinterpret_cast<SerializePhase_t>(g_adv_interf + rva::INTERF_SERIALIZE_PHASE);
@@ -2243,6 +2314,7 @@ bool install_all_hooks(bool& out_is_tacgame) {
     g_base_main  = reinterpret_cast<uintptr_t>(h_main);
     g_adv_interf = reinterpret_cast<uintptr_t>(h_interf);
     g_adv_game   = reinterpret_cast<uintptr_t>(h_game);
+    g_basic_game = reinterpret_cast<uintptr_t>(h_bgame);
     plugin_host::notify_battle_init(g_adv_game);
 
     out_is_tacgame = (h_interf != nullptr);
@@ -2345,8 +2417,25 @@ bool install_all_hooks(bool& out_is_tacgame) {
                        reinterpret_cast<void*>(&Detour_BasicGameGetKeyboardState),
                        reinterpret_cast<void**>(&g_orig_BasicGameGetKeyboardState));
         ok &= hook::install_inline(
+            g_hk_hider_tick,
+            reinterpret_cast<void*>(g_basic_game + rva::BASIC_GAME_HIDER_TICK),
+            reinterpret_cast<void*>(&Detour_HiderTick), 16);
+        // Patch 10-byte i_cursor tick thunk + 6B int3 pad (16B total) to drive tooltip hover timer at native FPS
+        {
+            auto* thunk = reinterpret_cast<uint8_t*>(g_basic_game + rva::BASIC_GAME_CURSOR_TICK_THUNK);
+            static const uint8_t kCursorThunkExpected[10] = {0xF3,0x0F,0x10,0x4A,0x10, 0xE9,0xC6,0xD1,0xFF,0xFF};
+            if (memcmp(thunk, kCursorThunkExpected, sizeof(kCursorThunkExpected)) == 0) {
+                ok &= hook::install_inline(
+                    g_hk_cursor_thunk,
+                    thunk,
+                    reinterpret_cast<void*>(&Detour_CursorTickThunk), 14);
+            } else {
+                LOG_WARN("Skipped i_cursor tick thunk hook (byte mismatch at basic_game+0x111700)");
+            }
+        }
+        ok &= hook::install_inline(
             g_hk_camera_tick,
-            reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(h_bgame) + rva::BASIC_GAME_CAMERA_TICK),
+            reinterpret_cast<void*>(g_basic_game + rva::BASIC_GAME_CAMERA_TICK),
             reinterpret_cast<void*>(&Detour_CameraTick), 14);
     }
     if (h_bphysic && out_is_tacgame) {
@@ -2387,12 +2476,7 @@ bool install_all_hooks(bool& out_is_tacgame) {
             reinterpret_cast<void*>(&Detour_ReadTrackFrame), 16);
     }
     if (h_interf) {
-        hook_iat_entry(h_interf, "KERNEL32.dll", "QueryPerformanceCounter",
-                       reinterpret_cast<void*>(&Detour_AdvInterfQPC),
-                       reinterpret_cast<void**>(&g_orig_AdvInterfQPC));
-        hook_iat_entry(h_interf, "MSVCP140.dll", "_Query_perf_counter",
-                       reinterpret_cast<void*>(&Detour_AdvInterfMsvcpQpc),
-                       reinterpret_cast<void**>(&g_orig_AdvInterfMsvcpQpc));
+        // NOTE: Keep adv_interf wall-clock QPC untouched so UI/hover/tooltip/menu timers never freeze on pause or WAN sync!
         hook_iat_entry(h_interf, "api-ms-win-crt-utility-l1-1-0.dll", "rand",
                        reinterpret_cast<void*>(&Detour_AdvInterfRand),
                        reinterpret_cast<void**>(&g_orig_AdvInterfRand));
@@ -2412,6 +2496,10 @@ bool install_all_hooks(bool& out_is_tacgame) {
             g_hk_start_battle,
             reinterpret_cast<void*>(g_adv_interf + rva::INTERF_DO_START_BATTLE),
             reinterpret_cast<void*>(&Detour_DoStartBattle), 16);
+        ok &= hook::install_inline(
+            g_hk_interf_ui_timer,
+            reinterpret_cast<void*>(g_adv_interf + rva::INTERF_UI_TIMER_TICK),
+            reinterpret_cast<void*>(&Detour_InterfUiTimerTick), 16);
         ok &= hook::install_inline(
             g_hk_interf_update,
             reinterpret_cast<void*>(g_adv_interf + rva::INTERF_FRAME_UPDATE),
@@ -2446,6 +2534,9 @@ void remove_all_hooks() {
     ReleaseSRWLockExclusive(&g_voice_lcg_lock);
     hook::remove_inline(g_hk_input_tick);
     hook::remove_inline(g_hk_mapeff_tick);
+    hook::remove_inline(g_hk_interf_ui_timer);
+    hook::remove_inline(g_hk_cursor_thunk);
+    hook::remove_inline(g_hk_hider_tick);
     hook::remove_inline(g_hk_camera_tick);
     hook::remove_inline(g_hk_animch_update);
     hook::remove_inline(g_hk_interf_update);

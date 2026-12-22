@@ -6,12 +6,12 @@
 namespace gtmf::proto {
 
 constexpr uint32_t MAGIC = 0x47544D50; // "GTMP"
-constexpr uint16_t PROTOCOL_VERSION = 1;
+constexpr uint16_t PROTOCOL_VERSION = 2;
 constexpr uint16_t DEFAULT_PORT = 27055;
 
-// Lockstep defaults: 50 ms sim step (20 Hz), 2-turn input delay (100 ms) for LAN, adjustable for WAN
+// Lockstep defaults: 50 ms sim step (20 Hz), 4-turn input delay (200 ms, WAN-ready)
 constexpr uint32_t DEFAULT_STEP_MS = 50;
-constexpr uint32_t DEFAULT_INPUT_DELAY_TURNS = 2;
+constexpr uint32_t DEFAULT_INPUT_DELAY_TURNS = 4;
 
 enum class MsgType : uint16_t {
     // Session / Bridge <-> Peer & Mod <-> Bridge
@@ -59,12 +59,22 @@ struct PacketHeader {
     uint32_t payload_size;
 };
 
+constexpr size_t HELLO_PAYLOAD_V1_SIZE = 36;
+
 struct HelloPayload {
     uint16_t version;
     uint8_t  role;       // 0 = Host, 1 = Client
     uint8_t  slot;       // 0 or 1 (for 1-PC multi-instance testing)
     char     name[32];
+    // Protocol v2 extensions (Host authoritative lockstep params + mod parity check)
+    uint32_t step_ms;
+    uint32_t input_delay;
+    uint32_t paths_crc32; // CRC32 of data\paths.cfgpack (detects missing mods/DLCs e.g. Tiger II)
+    uint32_t reserved;
 };
+
+constexpr uint8_t WARN_VERSION_MISMATCH = 1u << 0;
+constexpr uint8_t WARN_MODS_MISMATCH    = 1u << 1;
 
 struct PeerStatusPayload {
     uint8_t  role;           // 0 = Host, 1 = Client
@@ -75,6 +85,8 @@ struct PeerStatusPayload {
     uint32_t step_ms;
     uint32_t input_delay;
     char     peer_name[32];
+    uint8_t  warn_flags;     // WARN_* bitmask
+    uint8_t  reserved[3];
 };
 
 struct ProcessAttachedPayload {

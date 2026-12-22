@@ -69,6 +69,7 @@ public:
 
     std::atomic<bool> running{true};
     std::atomic<bool> peer_connected{false};
+    std::atomic<bool> peer_hello_received{false};
     std::atomic<bool> local_pipe_connected{false};
     std::atomic<bool> tac_launch_in_progress{false};
     std::atomic<bool> local_in_tac{false};
@@ -76,6 +77,19 @@ public:
     std::atomic<bool> local_battle_loaded{false};
     std::atomic<bool> peer_battle_loaded{false};
     std::atomic<uint32_t> rtt_ms{0};
+    std::atomic<uint8_t>  warn_flags{0};
+    uint32_t local_paths_crc = 0;
+
+    static uint32_t compute_file_crc32(const char* path) {
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (!f) return 0;
+        auto sz = static_cast<size_t>(f.tellg());
+        if (sz == 0 || sz > 16 * 1024 * 1024) return 0;
+        f.seekg(0);
+        std::vector<uint8_t> buf(sz);
+        f.read(reinterpret_cast<char*>(buf.data()), sz);
+        return crc32_compute(buf.data(), buf.size());
+    }
 
     std::mutex mtx;
     std::string peer_name = "Peer";
@@ -322,12 +336,13 @@ public:
         PeerStatusPayload st{};
         st.role = is_host ? 0 : 1;
         st.peer_connected = peer_connected.load() ? 1 : 0;
-        st.peer_in_tac = (local_battle_loaded.load() && peer_battle_loaded.load()) ? 1 : 0;
+        st.peer_in_tac = (local_battle_loaded.load() && peer_battle_loaded.load() && peer_hello_received.load()) ? 1 : 0;
         st.rtt_ms = rtt_ms.load();
-        st.step_ms = step_ms;
-        st.input_delay = input_delay;
+        st.warn_flags = warn_flags.load();
         {
             std::lock_guard<std::mutex> lk(mtx);
+            st.step_ms = step_ms;
+            st.input_delay = input_delay;
             st.deploy_flags = compute_deploy_flags_locked();
             strncpy_s(st.peer_name, peer_name.c_str(), _TRUNCATE);
         }
@@ -357,7 +372,8 @@ public:
         desired_speed = 100;
         last_local_hash = 0;
         last_local_hash_turn = 0xFFFFFFFFu;
-        lockstep_running = (peer_connected.load() && local_battle_loaded.load() && peer_battle_loaded.load());
+        lockstep_running = (peer_connected.load() && peer_hello_received.load() &&
+                            local_battle_loaded.load() && peer_battle_loaded.load());
         if (lockstep_running) {
             printf("[CO-OP] Both peers finished loading -> LOCKSTEP STARTING (step=%ums, delay=%u turns)\n",
                    step_ms, input_delay);
@@ -546,6 +562,10 @@ public:
             printf("[MOD] Queued local %s (%zu bytes) for lockstep turn %u\n",
                    type == MsgType::PlacementBlob ? "PHASE/PLACEMENT" : "ORDER",
                    len, next_send_turn);
+            if (type == MsgType::PlacementBlob) {
+                LOG_INFO("Queued PlacementBlob (%zu bytes) for turn %u (next_commit=%u, exec_turn=%u)",
+                         len, next_send_turn, next_commit_turn, last_local_hash_turn);
+            }
             break;
         }
         case MsgType::LocalControlReq: {
@@ -559,9 +579,11 @@ public:
                     host_deploy_ready = !host_deploy_ready;
                     printf("[DEPLOY] Host ready=%d (Client ready=%d)\n",
                            host_deploy_ready ? 1 : 0, client_deploy_ready ? 1 : 0);
+                    LOG_INFO("Deploy ready update: host=%d client=%d", host_deploy_ready ? 1 : 0, client_deploy_ready ? 1 : 0);
                     if (host_deploy_ready && client_deploy_ready) {
                         battle_started = true;
                         printf("[DEPLOY] Both players READY -> starting battle synchronously!\n");
+                        LOG_INFO("Both players READY -> sending StartBattleGo to Host mod");
                         pipe_outbox.push_back({MsgType::StartBattleGo, {}});
                     }
                     broadcast_deploy_flags_locked();
@@ -586,10 +608,18 @@ public:
             check_hash_locked(td->turn_id);
             break;
         }
+        case MsgType::BattleSeedSync: {
+            if (len >= 4) {
+                std::lock_guard<std::mutex> lk(mtx);
+                memcpy(&synced_battle_seed, data, 4);
+                LOG_INFO("Host cached battle_seed=0x%08X and forwarding to peer", synced_battle_seed);
+            }
+            queue_peer(type, data, len);
+            break;
+        }
         case MsgType::TacImageBegin:
         case MsgType::TacImageChunk:
         case MsgType::TacImageEnd:
-        case MsgType::BattleSeedSync:
         case MsgType::PeerPresence:
         case MsgType::TacticalPing:
         case MsgType::PlatoonClaim:
@@ -611,14 +641,50 @@ public:
     void handle_peer_msg(MsgType type, const uint8_t* data, size_t len) {
         switch (type) {
         case MsgType::Hello: {
-            if (len < sizeof(HelloPayload)) break;
+            if (len < HELLO_PAYLOAD_V1_SIZE) break;
             const auto* h = reinterpret_cast<const HelloPayload*>(data);
+            uint8_t wf = 0;
+            if (h->version != PROTOCOL_VERSION) {
+                wf |= WARN_VERSION_MISMATCH;
+                printf("[NET] WARNING: Protocol version mismatch (local=%u peer=%u) -- update Co-op mod on both PCs!\n",
+                       PROTOCOL_VERSION, h->version);
+                LOG_ERROR("Protocol version mismatch: local=%u peer=%u", PROTOCOL_VERSION, h->version);
+            }
             {
                 std::lock_guard<std::mutex> lk(mtx);
                 peer_name = std::string(h->name, strnlen(h->name, sizeof(h->name)));
+                if (len >= sizeof(HelloPayload)) {
+                    // Client ALWAYS adopts Host's authoritative step_ms & input_delay so mismatch deadlocks are impossible!
+                    if (!is_host && h->role == 0) {
+                        uint32_t old_step = step_ms;
+                        uint32_t old_delay = input_delay;
+                        if (h->step_ms >= 20 && h->step_ms <= 200) step_ms = h->step_ms;
+                        if (h->input_delay >= 1 && h->input_delay <= 20) input_delay = h->input_delay;
+                        if (step_ms != old_step || input_delay != old_delay) {
+                            printf("[NET] Adopted Host lockstep params: step=%ums delay=%u (local was step=%ums delay=%u)\n",
+                                   step_ms, input_delay, old_step, old_delay);
+                            LOG_INFO("Adopted Host lockstep params: step=%ums delay=%u (was step=%ums delay=%u)",
+                                     step_ms, input_delay, old_step, old_delay);
+                        }
+                    }
+                    if (local_paths_crc != 0 && h->paths_crc32 != 0 && h->paths_crc32 != local_paths_crc) {
+                        wf |= WARN_MODS_MISMATCH;
+                        printf("[NET] WARNING: Installed mods/DLCs differ (local paths CRC=0x%08X vs peer=0x%08X)!\n",
+                               local_paths_crc, h->paths_crc32);
+                        LOG_WARN("MOD/DLC MISMATCH: local paths.cfgpack CRC=0x%08X vs peer=0x%08X",
+                                 local_paths_crc, h->paths_crc32);
+                    }
+                }
+                warn_flags.store(wf);
+                peer_hello_received.store(true);
+                printf("[NET] Peer HELLO from '%s' (role=%s, ver=%u, step=%ums, delay=%u)\n",
+                       peer_name.c_str(), h->role == 0 ? "HOST" : "CLIENT", h->version, step_ms, input_delay);
+                LOG_INFO("Peer HELLO from '%s' (role=%s, ver=%u, step=%ums, delay=%u, warn=0x%02X)",
+                         peer_name.c_str(), h->role == 0 ? "HOST" : "CLIENT", h->version, step_ms, input_delay, wf);
+                if (!lockstep_running && local_battle_loaded.load() && peer_battle_loaded.load()) {
+                    reset_lockstep_session_locked();
+                }
             }
-            printf("[NET] Peer HELLO from '%s' (role=%s, ver=%u)\n",
-                   peer_name.c_str(), h->role == 0 ? "HOST" : "CLIENT", h->version);
             push_status_to_mod();
             break;
         }
@@ -642,9 +708,16 @@ public:
             peer_in_tac.store(p->is_tacgame != 0);
             peer_battle_loaded.store(false);
             printf("[NET] Peer switched to %s\n", p->is_tacgame ? "TACGAME" : "OPGAME");
+            LOG_INFO("Peer switched to %s", p->is_tacgame ? "TACGAME" : "OPGAME");
             {
                 std::lock_guard<std::mutex> lk(mtx);
                 reset_lockstep_session_locked();
+                if (is_host && p->is_tacgame && synced_battle_seed != 0) {
+                    NetMsg sm{MsgType::BattleSeedSync, std::vector<uint8_t>(4), {}};
+                    memcpy(sm.payload.data(), &synced_battle_seed, 4);
+                    queue_peer_locked(std::move(sm));
+                    LOG_INFO("Re-sent cached Host battle_seed=0x%08X to Client on TACGAME attach", synced_battle_seed);
+                }
             }
             push_status_to_mod();
             break;
@@ -811,13 +884,19 @@ public:
         }
 
         peer_connected.store(true);
+        peer_hello_received.store(false);
+        warn_flags.store(0);
         printf("[NET] Peer TCP connected!\n");
+        LOG_INFO("Peer TCP connected");
 
         HelloPayload hp{};
         hp.version = PROTOCOL_VERSION;
         hp.role = is_host ? 0 : 1;
         hp.slot = static_cast<uint8_t>(slot);
         strncpy_s(hp.name, player_name.c_str(), _TRUNCATE);
+        hp.step_ms = step_ms;
+        hp.input_delay = input_delay;
+        hp.paths_crc32 = local_paths_crc;
         queue_peer(MsgType::Hello, &hp, sizeof(hp));
 
         if (local_pipe_connected.load()) {
@@ -880,14 +959,17 @@ public:
         if (writer.joinable()) writer.join();
 
         peer_connected.store(false);
+        peer_hello_received.store(false);
         peer_in_tac.store(false);
         peer_battle_loaded.store(false);
+        warn_flags.store(0);
         {
             std::lock_guard<std::mutex> lk(mtx);
             lockstep_running = false;
             peer_outbox.clear();
         }
         printf("[NET] Peer disconnected.\n");
+        LOG_INFO("Peer disconnected");
         push_status_to_mod();
     }
 
@@ -1073,8 +1155,9 @@ int main(int argc, char** argv) {
     if (b.player_name == "Player" || b.player_name.empty()) b.player_name = b.is_host ? "Host" : "Client";
 
     gtmf::log::init("bridge", b.slot);
-    LOG_INFO("Bridge started (role=%s, slot=%d, port=%u, delay=%u, auto_exit=%d, grace=%ums)",
-             b.is_host ? "HOST" : "CLIENT", b.slot, b.port, b.input_delay,
+    b.local_paths_crc = Bridge::compute_file_crc32("data\\paths.cfgpack");
+    LOG_INFO("Bridge started (role=%s, slot=%d, port=%u, step=%u, delay=%u, paths_crc=0x%08X, auto_exit=%d, grace=%ums)",
+             b.is_host ? "HOST" : "CLIENT", b.slot, b.port, b.step_ms, b.input_delay, b.local_paths_crc,
              b.auto_exit_when_no_game ? 1 : 0, b.auto_exit_grace_ms);
     printf("=============================================================\n");
     printf("  GTMF Co-op Bridge (%s) | Slot %d | Port %u | Step %ums | Delay %u%s\n",

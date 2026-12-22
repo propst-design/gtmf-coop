@@ -26,9 +26,12 @@ namespace rva {
     constexpr size_t    OBJMAN_VT_DT1_LOG         = 0x228; // void (this, const char* msg)
     constexpr size_t    OBJMAN_OFF_DT1_ENABLED    = 0x25DC;
 
-    // basic_game.codelib & basic_input.codelib (smooth native FPS camera & input decoupled from lockstep dt)
-    constexpr uintptr_t BASIC_GAME_CAMERA_TICK    = 0x32740; // stolen = 14 bytes (i_camera::tick(cam, float dt))
-    constexpr uintptr_t BASIC_INPUT_TICK          = 0x05CF0; // stolen = 16 bytes (i_input::tick(inp, float dt))
+    // basic_game.codelib & basic_input.codelib (smooth native FPS camera, UI/tooltips & input decoupled from lockstep dt)
+    constexpr uintptr_t BASIC_GAME_HIDER_TICK        = 0x01E000; // stolen = 16 bytes (i_hider::tick(hider, float dt) - UI panels/menus/tooltips)
+    constexpr uintptr_t BASIC_GAME_CAMERA_TICK       = 0x032740; // stolen = 14 bytes (i_camera::tick(cam, float dt))
+    constexpr uintptr_t BASIC_GAME_CURSOR_TICK_IMPL  = 0x10E8D0; // i_cursor::tick(cursor, float dt) - tooltip hover accumulator [+0x1D0]
+    constexpr uintptr_t BASIC_GAME_CURSOR_TICK_THUNK = 0x111700; // 10-byte thunk + 6B int3 pad -> 14B direct jump
+    constexpr uintptr_t BASIC_INPUT_TICK             = 0x005CF0; // stolen = 16 bytes (i_input::tick(inp, float dt))
 
     // adv_physic.codelib
     constexpr uintptr_t PHYSIC_HUMAN_VOICE_TICK   = 0x0BC9D0; // stolen = 18 bytes (cosmetic soldier voice barks)
@@ -52,6 +55,7 @@ namespace rva {
     constexpr uintptr_t INTERF_SERIALIZE_PHASE    = 0x15090; // void (intereff, uint8_t is_end_placement)
     constexpr uintptr_t INTERF_DO_END_PLACEMENT   = 0x154F0; // stolen = 16 bytes
     constexpr uintptr_t INTERF_DO_START_BATTLE    = 0x15580; // stolen = 16 bytes
+    constexpr uintptr_t INTERF_UI_TIMER_TICK      = 0x44230; // stolen = 16 bytes (pause menu & binocular/HUD dt update)
     constexpr uintptr_t INTERF_FRAME_UPDATE       = 0x545B0; // stolen = 18 bytes (guaranteed Frame-1 capture)
     constexpr uintptr_t INTERF_MAPEFF_TICK        = 0x5F090; // stolen = 15 bytes (i_mapeff::tick(map, float dt))
 
