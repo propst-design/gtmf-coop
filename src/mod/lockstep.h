@@ -71,6 +71,8 @@ struct HudSnapshot {
     bool     desync_detected = false;
     bool     version_mismatch = false;
     bool     mods_mismatch = false;
+    bool     sim_opts_mismatch = false;
+    bool     peer_dropped_mid_battle = false;
     uint32_t rtt_ms = 0;
     uint32_t effective_delay = proto::DEFAULT_INPUT_DELAY_TURNS;
     uint32_t current_turn = 0;
@@ -99,6 +101,7 @@ public:
     int  slot() const { return m_slot; }
     bool is_tacgame() const { return m_is_tacgame; }
     bool has_synced_seed(uint32_t& out_seed) const;
+    bool has_synced_sim_opts(proto::SimOptsPayload& out_opts) const;
 
     // Called from adv_interf order capture hook
     void on_local_order_captured(const uint8_t* data, size_t len);
@@ -147,6 +150,8 @@ private:
     std::atomic<bool> m_is_host{true};
     std::atomic<bool> m_has_synced_seed{false};
     std::atomic<uint32_t> m_synced_seed{0};
+    bool m_has_synced_sim_opts = false;
+    proto::SimOptsPayload m_synced_sim_opts{};
     std::atomic<bool> m_pending_client_launch{false};
     std::atomic<bool> m_battle_loaded_sent{false};
     std::atomic<bool> m_pending_start_battle{false};

@@ -9,3 +9,4 @@ logs/
 *.dll
 *.log
 gtmf_coop.ini
+coop_user_opts_*.cfgpack

@@ -6,7 +6,7 @@
 namespace gtmf::proto {
 
 constexpr uint32_t MAGIC = 0x47544D50; // "GTMP"
-constexpr uint16_t PROTOCOL_VERSION = 2;
+constexpr uint16_t PROTOCOL_VERSION = 3;
 constexpr uint16_t DEFAULT_PORT = 27055;
 
 // Lockstep defaults: 50 ms sim step (20 Hz), 4-turn input delay (200 ms, WAN-ready)
@@ -28,6 +28,7 @@ enum class MsgType : uint16_t {
     ProcessAttached     = 13,  // mod -> bridge: pid, is_tacgame (0=opgame, 1=tacgame)
     BattleSeedSync      = 14,  // host -> client: uint32_t battle_seed
     BattleLoaded        = 15,  // mod -> bridge -> peer: Frame-1 i_intereff ready (map load done!)
+    SimOptsSync         = 16,  // bridge -> client mod: Host's authoritative SimOptsPayload (user_opts.cfgpack sim keys)
 
     // Deployment & Phase Sync
     DeployReady         = 20,  // player_id, ready_bool
@@ -60,6 +61,26 @@ struct PacketHeader {
 };
 
 constexpr size_t HELLO_PAYLOAD_V1_SIZE = 36;
+constexpr size_t HELLO_PAYLOAD_V2_SIZE = 52;
+
+constexpr size_t SIM_OPT_COUNT = 10;
+inline constexpr const char* kSimOptNames[SIM_OPT_COUNT] = {
+    "ai_level",
+    "ai_full_info",
+    "ai_ambush",
+    "phys_far50",
+    "order_adv",
+    "user_com_lev_spd",
+    "fire_wave",
+    "pop_turret",
+    "chas_qual",
+    "blood",
+};
+
+struct SimOptsPayload {
+    uint32_t valid_mask;              // bit i = 1 if kSimOptNames[i] was found in user_opts.cfgpack
+    uint32_t values[SIM_OPT_COUNT];   // raw u32 value from user_opts.cfgpack
+};
 
 struct HelloPayload {
     uint16_t version;
@@ -71,10 +92,14 @@ struct HelloPayload {
     uint32_t input_delay;
     uint32_t paths_crc32; // CRC32 of data\paths.cfgpack (detects missing mods/DLCs e.g. Tiger II)
     uint32_t reserved;
+    // Protocol v3 extension (simulation-critical user_opts.cfgpack parity & auto-sync)
+    SimOptsPayload sim_opts;
 };
 
-constexpr uint8_t WARN_VERSION_MISMATCH = 1u << 0;
-constexpr uint8_t WARN_MODS_MISMATCH    = 1u << 1;
+constexpr uint8_t WARN_VERSION_MISMATCH        = 1u << 0;
+constexpr uint8_t WARN_MODS_MISMATCH           = 1u << 1;
+constexpr uint8_t WARN_SIM_OPTS_MISMATCH       = 1u << 2;
+constexpr uint8_t WARN_PEER_DROPPED_MID_BATTLE = 1u << 3;
 
 struct PeerStatusPayload {
     uint8_t  role;           // 0 = Host, 1 = Client

@@ -1371,7 +1371,13 @@ void render_hud(IDXGISwapChain* sc) {
         return;
     }
 
-    bool show_warn_bar = snap.version_mismatch || snap.mods_mismatch;
+    static bool s_prev_dropped = false;
+    if (snap.peer_dropped_mid_battle && !s_prev_dropped) {
+        show_toast("PARTNER DISCONNECTED -- RETURNED TO SINGLE-PLAYER", 6000);
+    }
+    s_prev_dropped = snap.peer_dropped_mid_battle;
+
+    bool show_warn_bar = snap.version_mismatch || snap.mods_mismatch || snap.sim_opts_mismatch || snap.peer_dropped_mid_battle;
     bool show_deploy_bar = snap.lockstep_active && !snap.battle_started && !snap.desync_detected && !show_warn_bar;
 
     g_verts.clear();
@@ -1486,6 +1492,9 @@ void render_hud(IDXGISwapChain* sc) {
             if (snap.version_mismatch) {
                 push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, 0.58f, 0.08f, 0.08f, 0.96f, sw, sh);
                 push_text(px + 14.0f, py + 77.0f, 1.25f, "CO-OP VERSION MISMATCH -- UPDATE BOTH PCS!", 1.0f, 0.94f, 0.94f, 1.0f, sw, sh);
+            } else if (snap.peer_dropped_mid_battle) {
+                push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, 0.44f, 0.24f, 0.08f, 0.96f, sw, sh);
+                push_text(px + 14.0f, py + 77.0f, 1.20f, "PARTNER DISCONNECTED -- NOW PLAYING SINGLE-PLAYER", 1.0f, 0.95f, 0.84f, 1.0f, sw, sh);
             } else if (snap.desync_detected) {
                 push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, 0.58f, 0.08f, 0.08f, 0.96f, sw, sh);
                 snprintf(line4, sizeof(line4), "DESYNC T%u  HOST:%08X  CLIENT:%08X",
@@ -1494,6 +1503,9 @@ void render_hud(IDXGISwapChain* sc) {
             } else if (snap.mods_mismatch) {
                 push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, 0.48f, 0.28f, 0.06f, 0.96f, sw, sh);
                 push_text(px + 14.0f, py + 77.0f, 1.22f, "MOD/DLC MISMATCH -- MATCH MODS ON BOTH PCS!", 1.0f, 0.95f, 0.82f, 1.0f, sw, sh);
+            } else if (snap.sim_opts_mismatch) {
+                push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, 0.48f, 0.28f, 0.06f, 0.96f, sw, sh);
+                push_text(px + 14.0f, py + 77.0f, 1.18f, "SIM OPTIONS DIFFER -- RELAUNCH BATTLE TO AUTO-SYNC!", 1.0f, 0.95f, 0.82f, 1.0f, sw, sh);
             } else if (show_deploy_bar) {
                 bool host_rdy   = snap.is_host ? snap.local_deploy_ready : snap.peer_deploy_ready;
                 bool client_rdy = snap.is_host ? snap.peer_deploy_ready  : snap.local_deploy_ready;

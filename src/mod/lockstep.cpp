@@ -33,6 +33,13 @@ bool LockstepManager::has_synced_seed(uint32_t& out_seed) const {
     return true;
 }
 
+bool LockstepManager::has_synced_sim_opts(proto::SimOptsPayload& out_opts) const {
+    std::lock_guard<std::mutex> lk(m_mtx);
+    if (!m_has_synced_sim_opts) return false;
+    out_opts = m_synced_sim_opts;
+    return true;
+}
+
 void LockstepManager::on_local_order_captured(const uint8_t* data, size_t len) {
     if (!data || len == 0) return;
     {
@@ -285,18 +292,36 @@ void LockstepManager::on_ipc_message(proto::MsgType type, const uint8_t* data, s
         m_hud.battle_started     = (st->deploy_flags & 4u) != 0;
         m_hud.rtt_ms = st->rtt_ms;
         m_hud.effective_delay = st->input_delay;
-        m_hud.version_mismatch = (st->warn_flags & proto::WARN_VERSION_MISMATCH) != 0;
-        m_hud.mods_mismatch    = (st->warn_flags & proto::WARN_MODS_MISMATCH) != 0;
+        m_hud.version_mismatch        = (st->warn_flags & proto::WARN_VERSION_MISMATCH) != 0;
+        m_hud.mods_mismatch           = (st->warn_flags & proto::WARN_MODS_MISMATCH) != 0;
+        m_hud.sim_opts_mismatch       = (st->warn_flags & proto::WARN_SIM_OPTS_MISMATCH) != 0;
+        m_hud.peer_dropped_mid_battle = (st->warn_flags & proto::WARN_PEER_DROPPED_MID_BATTLE) != 0;
         m_hud.peer_name = std::string(st->peer_name, strnlen(st->peer_name, sizeof(st->peer_name)));
         if (m_hud.version_mismatch) {
             m_hud.status_line = "VERSION MISMATCH -- UPDATE BOTH PCS!";
+        } else if (m_hud.peer_dropped_mid_battle) {
+            m_hud.status_line = "PARTNER DROPPED -- SINGLE-PLAYER";
         } else if (active) {
-            m_hud.status_line = m_hud.mods_mismatch ? "LOCKSTEP ACTIVE (MOD MISMATCH!)" : "CO-OP LOCKSTEP ACTIVE";
+            if (m_hud.mods_mismatch)          m_hud.status_line = "LOCKSTEP ACTIVE (MOD MISMATCH!)";
+            else if (m_hud.sim_opts_mismatch) m_hud.status_line = "LOCKSTEP ACTIVE (OPT MISMATCH!)";
+            else                              m_hud.status_line = "CO-OP LOCKSTEP ACTIVE";
         } else if (st->peer_connected) {
-            m_hud.status_line = m_is_tacgame ? "Waiting for peer to enter battle..." : "Peer connected (in lobby)";
+            m_hud.status_line = m_is_tacgame ? "Waiting for peer battle..." : "Peer connected (in lobby)";
         } else {
             m_hud.status_line = (st->role == 0) ? "HOST: waiting for client..." : "CLIENT: connecting to host...";
         }
+        break;
+    }
+    case proto::MsgType::SimOptsSync: {
+        if (len < sizeof(proto::SimOptsPayload)) break;
+        proto::SimOptsPayload opts{};
+        memcpy(&opts, data, sizeof(opts));
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            m_synced_sim_opts = opts;
+            m_has_synced_sim_opts = true;
+        }
+        LOG_INFO("Received synced Host sim options (valid_mask=0x%03X)", opts.valid_mask);
         break;
     }
     case proto::MsgType::BattleSeedSync: {

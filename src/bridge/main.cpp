@@ -79,6 +79,127 @@ public:
     std::atomic<uint32_t> rtt_ms{0};
     std::atomic<uint8_t>  warn_flags{0};
     uint32_t local_paths_crc = 0;
+    std::string local_user_opts_path;
+    std::string client_patched_opts_path;
+    SimOptsPayload local_sim_opts{};
+    SimOptsPayload host_sim_opts{};
+    bool           has_host_sim_opts = false;
+
+    static std::string resolve_user_opts_path() {
+        std::string profile_id = "cloud";
+        std::ifstream f("users\\profiles\\cur_profile.engcfg");
+        if (f) {
+            std::string line;
+            while (std::getline(f, line)) {
+                auto pos = line.find("cur_id");
+                if (pos == std::string::npos) continue;
+                auto eq = line.find('=', pos);
+                if (eq == std::string::npos) continue;
+                std::string val = line.substr(eq + 1);
+                auto sc = val.find(';');
+                if (sc != std::string::npos) val.resize(sc);
+                size_t b = 0;
+                while (b < val.size() && (val[b] == ' ' || val[b] == '\t' || val[b] == '\r' || val[b] == '\n')) ++b;
+                size_t e = val.size();
+                while (e > b && (val[e - 1] == ' ' || val[e - 1] == '\t' || val[e - 1] == '\r' || val[e - 1] == '\n')) --e;
+                if (e > b) {
+                    profile_id = val.substr(b, e - b);
+                    break;
+                }
+            }
+        }
+        std::string cand = "users\\profiles\\" + profile_id + "\\user_opts.cfgpack";
+        if (GetFileAttributesA(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
+        return "users\\profiles\\cloud\\user_opts.cfgpack";
+    }
+
+    static SimOptsPayload read_sim_opts_from_cfgpack(const std::string& path) {
+        SimOptsPayload out{};
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (!f) return out;
+        auto sz = static_cast<size_t>(f.tellg());
+        if (sz < 0x40 || sz > 4 * 1024 * 1024) return out;
+        f.seekg(0);
+        std::vector<uint8_t> buf(sz);
+        f.read(reinterpret_cast<char*>(buf.data()), sz);
+        if (memcmp(buf.data(), "AZCF", 4) != 0) return out;
+
+        for (size_t pos = 0x20; pos + 36 <= sz; pos += 0x20) {
+            const char* nm = reinterpret_cast<const char*>(buf.data() + pos);
+            if (nm[0] < 'a' || nm[0] > 'z') continue;
+            size_t nlen = strnlen(nm, 32);
+            if (nlen < 3 || nlen >= 32) continue;
+            for (size_t k = 0; k < SIM_OPT_COUNT; ++k) {
+                if (strcmp(nm, kSimOptNames[k]) == 0) {
+                    uint32_t v = 0;
+                    memcpy(&v, buf.data() + pos + 32, 4);
+                    out.valid_mask |= (1u << k);
+                    out.values[k] = v;
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+
+    static bool write_patched_user_opts(const std::string& src_path, const std::string& dst_path,
+                                        const SimOptsPayload& host_opts, int& out_patched, int& out_missing) {
+        out_patched = 0;
+        out_missing = 0;
+        std::ifstream f(src_path, std::ios::binary | std::ios::ate);
+        if (!f) return false;
+        auto sz = static_cast<size_t>(f.tellg());
+        if (sz < 0x40 || sz > 4 * 1024 * 1024) return false;
+        f.seekg(0);
+        std::vector<uint8_t> buf(sz);
+        f.read(reinterpret_cast<char*>(buf.data()), sz);
+        if (memcmp(buf.data(), "AZCF", 4) != 0) return false;
+
+        uint32_t found_mask = 0;
+        for (size_t pos = 0x20; pos + 36 <= sz; pos += 0x20) {
+            const char* nm = reinterpret_cast<const char*>(buf.data() + pos);
+            if (nm[0] < 'a' || nm[0] > 'z') continue;
+            size_t nlen = strnlen(nm, 32);
+            if (nlen < 3 || nlen >= 32) continue;
+            for (size_t k = 0; k < SIM_OPT_COUNT; ++k) {
+                if ((host_opts.valid_mask & (1u << k)) == 0) continue;
+                if (strcmp(nm, kSimOptNames[k]) == 0) {
+                    found_mask |= (1u << k);
+                    uint32_t cur_v = 0;
+                    memcpy(&cur_v, buf.data() + pos + 32, 4);
+                    if (cur_v != host_opts.values[k]) {
+                        memcpy(buf.data() + pos + 32, &host_opts.values[k], 4);
+                        out_patched++;
+                    }
+                    break;
+                }
+            }
+        }
+        for (size_t k = 0; k < SIM_OPT_COUNT; ++k) {
+            if ((host_opts.valid_mask & (1u << k)) && !(found_mask & (1u << k))) {
+                out_missing++;
+            }
+        }
+        CreateDirectoryA("gtmf_coop", nullptr);
+        std::string tmp = dst_path + ".tmp";
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out.write(reinterpret_cast<const char*>(buf.data()), buf.size());
+        out.close();
+        return MoveFileExA(tmp.c_str(), dst_path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    }
+
+    static std::string format_sim_opts(const SimOptsPayload& o) {
+        std::string s;
+        for (size_t k = 0; k < SIM_OPT_COUNT; ++k) {
+            if ((o.valid_mask & (1u << k)) == 0) continue;
+            if (!s.empty()) s += " ";
+            s += kSimOptNames[k];
+            s += "=";
+            s += std::to_string(o.values[k]);
+        }
+        return s;
+    }
 
     static uint32_t compute_file_crc32(const char* path) {
         std::ifstream f(path, std::ios::binary | std::ios::ate);
@@ -100,6 +221,7 @@ public:
 
     // Lockstep state
     bool     lockstep_running = false;
+    bool     battle_session_aborted = false; // Set on mid-battle peer drop; prevents Turn-0 reset on stray reconnect!
     bool     host_deploy_ready = false;
     bool     client_deploy_ready = false;
     bool     battle_started = false;
@@ -110,6 +232,9 @@ public:
     uint32_t last_local_hash  = 0;
     uint32_t last_local_hash_turn = 0xFFFFFFFFu;
     std::vector<std::vector<uint8_t>> pending_local_events;
+    // Atomic End-Placement (sub=1) + Start-Battle (sub=2) staging so the pair NEVER splits across two turns!
+    std::vector<uint8_t> staged_placement_sub1;
+    std::chrono::steady_clock::time_point staged_placement_at{};
     std::map<uint32_t, TurnBundle> turns;
     std::map<uint32_t, uint32_t> local_hashes;
     std::map<uint32_t, uint32_t> remote_hashes;
@@ -241,6 +366,18 @@ public:
             if (!wp.empty()) {
                 SetEnvironmentVariableA("GTMF_COOP_WINPOS", wp.c_str());
             }
+            std::string opts_override;
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                if (!is_host && !client_patched_opts_path.empty()) {
+                    opts_override = client_patched_opts_path;
+                }
+            }
+            if (!opts_override.empty()) {
+                SetEnvironmentVariableA("GTMF_COOP_USER_OPTS_OVERRIDE", opts_override.c_str());
+            } else {
+                SetEnvironmentVariableA("GTMF_COOP_USER_OPTS_OVERRIDE", nullptr);
+            }
             STARTUPINFOA si{};
             si.cb = sizeof(si);
             PROCESS_INFORMATION pi{};
@@ -336,11 +473,12 @@ public:
         PeerStatusPayload st{};
         st.role = is_host ? 0 : 1;
         st.peer_connected = peer_connected.load() ? 1 : 0;
-        st.peer_in_tac = (local_battle_loaded.load() && peer_battle_loaded.load() && peer_hello_received.load()) ? 1 : 0;
-        st.rtt_ms = rtt_ms.load();
-        st.warn_flags = warn_flags.load();
         {
             std::lock_guard<std::mutex> lk(mtx);
+            st.peer_in_tac = (!battle_session_aborted && local_battle_loaded.load() &&
+                              peer_battle_loaded.load() && peer_hello_received.load()) ? 1 : 0;
+            st.rtt_ms = rtt_ms.load();
+            st.warn_flags = warn_flags.load();
             st.step_ms = step_ms;
             st.input_delay = input_delay;
             st.deploy_flags = compute_deploy_flags_locked();
@@ -363,6 +501,7 @@ public:
         local_hashes.clear();
         remote_hashes.clear();
         pending_local_events.clear();
+        staged_placement_sub1.clear();
         host_deploy_ready = false;
         client_deploy_ready = false;
         battle_started = false;
@@ -372,6 +511,11 @@ public:
         desired_speed = 100;
         last_local_hash = 0;
         last_local_hash_turn = 0xFFFFFFFFu;
+        if (battle_session_aborted) {
+            lockstep_running = false;
+            LOG_INFO("Skipping lockstep restart: previous battle ended by mid-battle disconnect (start a fresh battle to resume Co-op)");
+            return;
+        }
         lockstep_running = (peer_connected.load() && peer_hello_received.load() &&
                             local_battle_loaded.load() && peer_battle_loaded.load());
         if (lockstep_running) {
@@ -481,6 +625,13 @@ public:
             {
                 std::lock_guard<std::mutex> lk(mtx);
                 if (lockstep_running) {
+                    // Safety fallback: if a staged sub=1 End-Placement blob waited >2s without sub=2, flush it
+                    if (!staged_placement_sub1.empty() &&
+                        std::chrono::duration_cast<std::chrono::milliseconds>(now - staged_placement_at).count() >= 2000) {
+                        LOG_WARN("Flushing staged PlacementBlob sub=1 after 2s timeout without sub=2");
+                        pending_local_events.push_back(std::move(staged_placement_sub1));
+                        staged_placement_sub1.clear();
+                    }
                     // Gate against actual executed turn so bridge never runs ahead of a slow client
                     uint32_t exec_ref = (last_local_hash_turn == 0xFFFFFFFFu) ? 0 : (last_local_hash_turn + 1);
                     uint32_t limit = (exec_ref < next_commit_turn ? exec_ref : next_commit_turn) + input_delay + 2;
@@ -534,11 +685,20 @@ public:
             queue_peer(MsgType::ProcessAttached, data, len);
             {
                 std::lock_guard<std::mutex> lk(mtx);
+                battle_session_aborted = false;
+                warn_flags.store(static_cast<uint8_t>(warn_flags.load() & ~WARN_PEER_DROPPED_MID_BATTLE));
                 reset_lockstep_session_locked();
-                if (!is_host && p->is_tacgame && synced_battle_seed != 0) {
-                    NetMsg sm{MsgType::BattleSeedSync, std::vector<uint8_t>(4)};
-                    memcpy(sm.payload.data(), &synced_battle_seed, 4);
-                    pipe_outbox.push_back(std::move(sm));
+                if (!is_host && p->is_tacgame) {
+                    if (synced_battle_seed != 0) {
+                        NetMsg sm{MsgType::BattleSeedSync, std::vector<uint8_t>(4)};
+                        memcpy(sm.payload.data(), &synced_battle_seed, 4);
+                        pipe_outbox.push_back(std::move(sm));
+                    }
+                    if (has_host_sim_opts) {
+                        NetMsg om{MsgType::SimOptsSync, std::vector<uint8_t>(sizeof(SimOptsPayload))};
+                        memcpy(om.payload.data(), &host_sim_opts, sizeof(SimOptsPayload));
+                        pipe_outbox.push_back(std::move(om));
+                    }
                 }
             }
             push_status_to_mod();
@@ -555,17 +715,43 @@ public:
             push_status_to_mod();
             break;
         }
-        case MsgType::LocalOrderCaptured:
-        case MsgType::PlacementBlob: {
+        case MsgType::LocalOrderCaptured: {
             std::lock_guard<std::mutex> lk(mtx);
             pending_local_events.emplace_back(data, data + len);
-            printf("[MOD] Queued local %s (%zu bytes) for lockstep turn %u\n",
-                   type == MsgType::PlacementBlob ? "PHASE/PLACEMENT" : "ORDER",
-                   len, next_send_turn);
-            if (type == MsgType::PlacementBlob) {
-                LOG_INFO("Queued PlacementBlob (%zu bytes) for turn %u (next_commit=%u, exec_turn=%u)",
-                         len, next_send_turn, next_commit_turn, last_local_hash_turn);
+            printf("[MOD] Queued local ORDER (%zu bytes) for lockstep turn %u\n", len, next_send_turn);
+            break;
+        }
+        case MsgType::PlacementBlob: {
+            std::lock_guard<std::mutex> lk(mtx);
+            uint32_t kind = 0, sub = 0;
+            if (len >= 8) {
+                memcpy(&kind, data, 4);
+                memcpy(&sub, data + 4, 4);
             }
+            if (kind == 2 && sub == 1) {
+                // Hold End-Placement (sub=1) until Start-Battle (sub=2) arrives so BOTH execute
+                // atomically in the EXACT same lockstep turn (prevents Turn N/N+1 split desync!).
+                staged_placement_sub1.assign(data, data + len);
+                staged_placement_at = std::chrono::steady_clock::now();
+                LOG_INFO("Staged PlacementBlob sub=1 (%zu bytes) awaiting atomic sub=2 bundle", len);
+                break;
+            }
+            if (kind == 2 && sub == 2 && !staged_placement_sub1.empty()) {
+                size_t s1_len = staged_placement_sub1.size();
+                pending_local_events.push_back(std::move(staged_placement_sub1));
+                staged_placement_sub1.clear();
+                pending_local_events.emplace_back(data, data + len);
+                printf("[MOD] Queued ATOMIC PHASE/PLACEMENT pair (sub=1 %zuB + sub=2 %zuB) for lockstep turn %u\n",
+                       s1_len, len, next_send_turn);
+                LOG_INFO("Queued ATOMIC PlacementBlob pair (sub=1 %zuB + sub=2 %zuB) for turn %u (next_commit=%u, exec_turn=%u)",
+                         s1_len, len, next_send_turn, next_commit_turn, last_local_hash_turn);
+                break;
+            }
+            pending_local_events.emplace_back(data, data + len);
+            printf("[MOD] Queued local PHASE/PLACEMENT (sub=%u, %zu bytes) for lockstep turn %u\n",
+                   sub, len, next_send_turn);
+            LOG_INFO("Queued PlacementBlob (sub=%u, %zu bytes) for turn %u (next_commit=%u, exec_turn=%u)",
+                     sub, len, next_send_turn, next_commit_turn, last_local_hash_turn);
             break;
         }
         case MsgType::LocalControlReq: {
@@ -653,7 +839,7 @@ public:
             {
                 std::lock_guard<std::mutex> lk(mtx);
                 peer_name = std::string(h->name, strnlen(h->name, sizeof(h->name)));
-                if (len >= sizeof(HelloPayload)) {
+                if (len >= HELLO_PAYLOAD_V2_SIZE) {
                     // Client ALWAYS adopts Host's authoritative step_ms & input_delay so mismatch deadlocks are impossible!
                     if (!is_host && h->role == 0) {
                         uint32_t old_step = step_ms;
@@ -674,6 +860,57 @@ public:
                         LOG_WARN("MOD/DLC MISMATCH: local paths.cfgpack CRC=0x%08X vs peer=0x%08X",
                                  local_paths_crc, h->paths_crc32);
                     }
+                }
+                if (len >= sizeof(HelloPayload)) {
+                    // Compare simulation-critical user_opts.cfgpack settings and auto-sync Client -> Host!
+                    std::string diffs;
+                    int diff_cnt = 0;
+                    for (size_t k = 0; k < SIM_OPT_COUNT; ++k) {
+                        bool lv = (local_sim_opts.valid_mask & (1u << k)) != 0;
+                        bool rv = (h->sim_opts.valid_mask & (1u << k)) != 0;
+                        if (lv && rv && local_sim_opts.values[k] != h->sim_opts.values[k]) {
+                            diff_cnt++;
+                            if (!diffs.empty()) diffs += ", ";
+                            diffs += std::string(kSimOptNames[k]) + "(local=" +
+                                     std::to_string(local_sim_opts.values[k]) + " vs peer=" +
+                                     std::to_string(h->sim_opts.values[k]) + ")";
+                        }
+                    }
+                    if (diff_cnt > 0) {
+                        LOG_WARN("SIM OPTS DIFF (%d): %s", diff_cnt, diffs.c_str());
+                        printf("[NET] Sim options differ (%d): %s\n", diff_cnt, diffs.c_str());
+                    } else {
+                        LOG_INFO("Sim options match peer (%s)", format_sim_opts(h->sim_opts).c_str());
+                    }
+                    if (!is_host && h->role == 0 && h->sim_opts.valid_mask != 0) {
+                        host_sim_opts = h->sim_opts;
+                        has_host_sim_opts = true;
+                        char dst_path[128];
+                        snprintf(dst_path, sizeof(dst_path), "gtmf_coop\\coop_user_opts_slot%d.cfgpack", slot);
+                        int patched = 0, missing = 0;
+                        if (write_patched_user_opts(local_user_opts_path, dst_path, host_sim_opts, patched, missing)) {
+                            client_patched_opts_path = dst_path;
+                            LOG_INFO("Prepared non-destructive Client sim-opts override '%s' (patched=%d, missing=%d)",
+                                     dst_path, patched, missing);
+                            if (missing > 0) wf |= WARN_SIM_OPTS_MISMATCH;
+                        } else if (diff_cnt > 0) {
+                            wf |= WARN_SIM_OPTS_MISMATCH;
+                            LOG_WARN("Failed to write Client sim-opts override from '%s'", local_user_opts_path.c_str());
+                        }
+                        if (local_pipe_connected.load()) {
+                            NetMsg om{MsgType::SimOptsSync, std::vector<uint8_t>(sizeof(SimOptsPayload))};
+                            memcpy(om.payload.data(), &host_sim_opts, sizeof(SimOptsPayload));
+                            pipe_outbox.push_back(std::move(om));
+                        }
+                        // If Client already finished loading tacgame BEFORE Hello arrived and options differed, warn!
+                        if (local_battle_loaded.load() && diff_cnt > 0) {
+                            wf |= WARN_SIM_OPTS_MISMATCH;
+                            LOG_WARN("Client already loaded tacgame before Host sim-opts arrived; restart battle to apply");
+                        }
+                    }
+                }
+                if (battle_session_aborted) {
+                    wf |= WARN_PEER_DROPPED_MID_BATTLE;
                 }
                 warn_flags.store(wf);
                 peer_hello_received.store(true);
@@ -897,6 +1134,10 @@ public:
         hp.step_ms = step_ms;
         hp.input_delay = input_delay;
         hp.paths_crc32 = local_paths_crc;
+        // Refresh local user_opts right before handshake so recent Options edits are picked up!
+        local_user_opts_path = resolve_user_opts_path();
+        local_sim_opts = read_sim_opts_from_cfgpack(local_user_opts_path);
+        hp.sim_opts = local_sim_opts;
         queue_peer(MsgType::Hello, &hp, sizeof(hp));
 
         if (local_pipe_connected.load()) {
@@ -962,11 +1203,20 @@ public:
         peer_hello_received.store(false);
         peer_in_tac.store(false);
         peer_battle_loaded.store(false);
-        warn_flags.store(0);
         {
             std::lock_guard<std::mutex> lk(mtx);
+            bool dropped_mid_battle = lockstep_running && (battle_started || next_commit_turn > input_delay + 4);
             lockstep_running = false;
             peer_outbox.clear();
+            staged_placement_sub1.clear();
+            if (dropped_mid_battle) {
+                battle_session_aborted = true;
+                warn_flags.store(WARN_PEER_DROPPED_MID_BATTLE);
+                LOG_WARN("Peer disconnected mid-battle (turn=%u, battle_started=%d) -> returning local game cleanly to SP",
+                         next_commit_turn, battle_started ? 1 : 0);
+            } else {
+                warn_flags.store(0);
+            }
         }
         printf("[NET] Peer disconnected.\n");
         LOG_INFO("Peer disconnected");
@@ -1085,16 +1335,20 @@ public:
                 }
                 if (!alive) break;
 
-                DWORD avail = 0;
-                if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr)) { alive = false; break; }
-                if (avail >= sizeof(PacketHeader)) {
+                bool read_any = false;
+                for (int burst = 0; burst < 16 && alive; ++burst) {
+                    DWORD avail = 0;
+                    if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr)) { alive = false; break; }
+                    if (avail < sizeof(PacketHeader)) break;
                     PacketHeader hdr{};
                     if (!pipe_read_all(h, &hdr, sizeof(hdr))) { alive = false; break; }
                     if (hdr.magic != MAGIC || hdr.payload_size > 16 * 1024 * 1024) { alive = false; break; }
                     std::vector<uint8_t> body(hdr.payload_size);
                     if (hdr.payload_size > 0 && !pipe_read_all(h, body.data(), body.size())) { alive = false; break; }
                     handle_mod_msg(static_cast<MsgType>(hdr.type), body.data(), body.size());
-                } else {
+                    read_any = true;
+                }
+                if (!read_any && alive) {
                     Sleep(1);
                 }
             }
@@ -1156,9 +1410,12 @@ int main(int argc, char** argv) {
 
     gtmf::log::init("bridge", b.slot);
     b.local_paths_crc = Bridge::compute_file_crc32("data\\paths.cfgpack");
+    b.local_user_opts_path = Bridge::resolve_user_opts_path();
+    b.local_sim_opts = Bridge::read_sim_opts_from_cfgpack(b.local_user_opts_path);
     LOG_INFO("Bridge started (role=%s, slot=%d, port=%u, step=%u, delay=%u, paths_crc=0x%08X, auto_exit=%d, grace=%ums)",
              b.is_host ? "HOST" : "CLIENT", b.slot, b.port, b.step_ms, b.input_delay, b.local_paths_crc,
              b.auto_exit_when_no_game ? 1 : 0, b.auto_exit_grace_ms);
+    LOG_INFO("Local sim opts from '%s': %s", b.local_user_opts_path.c_str(), Bridge::format_sim_opts(b.local_sim_opts).c_str());
     printf("=============================================================\n");
     printf("  GTMF Co-op Bridge (%s) | Slot %d | Port %u | Step %ums | Delay %u%s\n",
            b.is_host ? "HOST" : ("CLIENT -> " + b.host_ip).c_str(),

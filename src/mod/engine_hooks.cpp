@@ -8,6 +8,7 @@
 #include <intrin.h>
 #include <cstring>
 #include <cmath>
+#include <fstream>
 #include <atomic>
 #include <string>
 #include <thread>
@@ -155,6 +156,7 @@ bool     g_squad_voice_lcg_init = false;
 std::atomic<float>    g_real_render_dt{0.016667f};
 std::atomic<bool>     g_battle_phase_started{false};
 std::atomic<uint32_t> g_battle_seed_cached{0};
+std::atomic<bool>     g_is_tacgame{false};
 
 HANDLE g_tacplc_mutex = nullptr;
 struct ScopedTacPlcLock {
@@ -248,6 +250,160 @@ double         g_sp_last_sim_time = -1.0;
 uint32_t       g_sp_pending_phys_ms = 0;
 thread_local uint32_t tl_coop_plugin_ms = 0;
 bool           g_diag_logged_cam = false;
+int            g_cam_underground_frames = 0;
+uint64_t       g_last_cam_rescue_ms = 0;
+
+struct CamDiagInfo {
+    float    look[3];
+    float    eye[3];
+    void*    attached_obj;
+    uint8_t  mode433;
+    uint32_t interp50c;
+};
+
+static bool seh_inspect_and_rescue_camera(void* intereff, float ground_y, bool do_rescue, CamDiagInfo* out_info) {
+    __try {
+        void* cam = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(intereff) + rva::INTERF_OFF_CAMERA);
+        if (!cam) return false;
+        auto* base = reinterpret_cast<uint8_t*>(cam);
+        if (out_info) {
+            memcpy(out_info->look, base + 0x200, 12);
+            memcpy(out_info->eye,  base + 0x2E0, 12);
+            out_info->attached_obj = *reinterpret_cast<void**>(base + 0x408);
+            out_info->mode433      = *(base + 0x433);
+            out_info->interp50c    = *reinterpret_cast<uint32_t*>(base + 0x50C);
+        }
+        if (do_rescue && std::isfinite(ground_y)) {
+            // Detach any stale unit-follow target & lift camera cleanly above terrain!
+            *reinterpret_cast<void**>(base + 0x408) = nullptr;
+            *(base + 0x433) = 0;
+            *reinterpret_cast<uint32_t*>(base + 0x50C) = 0;
+            *reinterpret_cast<float*>(base + 0x43C) = ground_y;
+            float* look_y = reinterpret_cast<float*>(base + 0x204);
+            float* eye_y  = reinterpret_cast<float*>(base + 0x2E4);
+            if (!std::isfinite(*look_y) || *look_y < ground_y + 2.0f) *look_y = ground_y + 2.0f;
+            if (!std::isfinite(*eye_y)  || *eye_y  < ground_y + 12.0f) *eye_y  = ground_y + 12.0f;
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static bool ends_with_user_opts(const char* path) {
+    if (!path) return false;
+    const char* suffix = "user_opts.cfgpack";
+    size_t plen = strlen(path);
+    size_t slen = strlen(suffix);
+    if (plen < slen) return false;
+    return _stricmp(path + plen - slen, suffix) == 0;
+}
+
+static std::string resolve_active_user_opts_relpath() {
+    std::string profile_id = "cloud";
+    std::ifstream f("users\\profiles\\cur_profile.engcfg");
+    if (f) {
+        std::string line;
+        while (std::getline(f, line)) {
+            auto pos = line.find("cur_id");
+            if (pos == std::string::npos) continue;
+            auto eq = line.find('=', pos);
+            if (eq == std::string::npos) continue;
+            std::string val = line.substr(eq + 1);
+            auto sc = val.find(';');
+            if (sc != std::string::npos) val.resize(sc);
+            size_t b = 0;
+            while (b < val.size() && (val[b] == ' ' || val[b] == '\t' || val[b] == '\r' || val[b] == '\n')) ++b;
+            size_t e = val.size();
+            while (e > b && (val[e - 1] == ' ' || val[e - 1] == '\t' || val[e - 1] == '\r' || val[e - 1] == '\n')) --e;
+            if (e > b) { profile_id = val.substr(b, e - b); break; }
+        }
+    }
+    std::string cand = "users\\profiles\\" + profile_id + "\\user_opts.cfgpack";
+    if (GetFileAttributesA(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
+    return "users\\profiles\\cloud\\user_opts.cfgpack";
+}
+
+static int seh_patch_inmemory_user_opts(void* objman, const char* rel_path, const proto::SimOptsPayload* opts, int* out_found) {
+    int patched = 0;
+    int found = 0;
+    __try {
+        if (!objman || !rel_path || !opts || opts->valid_mask == 0) return 0;
+        auto om_vt = *reinterpret_cast<void***>(objman);
+        using GetFs_t = void*(__fastcall*)(void*);
+        void* fs = reinterpret_cast<GetFs_t>(om_vt[0x100 / 8])(objman);
+        if (!fs) return 0;
+        auto fs_vt = *reinterpret_cast<void***>(fs);
+        using OpenCfg_t = void*(__fastcall*)(void*, const char*, uint8_t, uint32_t, uint8_t);
+        void* cb = reinterpret_cast<OpenCfg_t>(fs_vt[0xE8 / 8])(fs, rel_path, 1, 0, 0);
+        if (!cb) return 0;
+        uint8_t* data = *reinterpret_cast<uint8_t**>(reinterpret_cast<uintptr_t>(cb) + 0x08);
+        uint32_t sz   = *reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(cb) + 0x10);
+        if (!data || sz < 0x40 || sz > 4 * 1024 * 1024) return 0;
+        if (memcmp(data, "AZCF", 4) != 0) return 0;
+
+        DWORD old_prot = 0;
+        bool prot_changed = (VirtualProtect(data, sz, PAGE_WRITECOPY, &old_prot) != 0);
+        for (size_t pos = 0x20; pos + 36 <= sz; pos += 0x20) {
+            const char* nm = reinterpret_cast<const char*>(data + pos);
+            if (nm[0] < 'a' || nm[0] > 'z') continue;
+            size_t nlen = strnlen(nm, 32);
+            if (nlen < 3 || nlen >= 32) continue;
+            for (size_t k = 0; k < proto::SIM_OPT_COUNT; ++k) {
+                if ((opts->valid_mask & (1u << k)) == 0) continue;
+                if (strcmp(nm, proto::kSimOptNames[k]) == 0) {
+                    found++;
+                    uint32_t cur_v = 0;
+                    memcpy(&cur_v, data + pos + 32, 4);
+                    if (cur_v != opts->values[k]) {
+                        memcpy(data + pos + 32, &opts->values[k], 4);
+                        patched++;
+                    }
+                    break;
+                }
+            }
+        }
+        if (prot_changed) {
+            DWORD dummy = 0;
+            VirtualProtect(data, sz, old_prot, &dummy);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+    if (out_found) *out_found = found;
+    return patched;
+}
+
+using CreateFileA_t = HANDLE(WINAPI*)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+CreateFileA_t g_orig_ShellCreateFileA = nullptr;
+CreateFileA_t g_orig_MainCreateFileA  = nullptr;
+std::atomic<bool> g_logged_opts_redirect{false};
+
+HANDLE WINAPI Detour_CreateFileA_Impl(LPCSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
+                                      LPSECURITY_ATTRIBUTES lpSec, DWORD dwDisp, DWORD dwFlags, HANDLE hTpl,
+                                      CreateFileA_t orig_fn) {
+    if (g_is_tacgame.load() && lpFileName && (dwDesiredAccess & GENERIC_WRITE) == 0 && ends_with_user_opts(lpFileName)) {
+        char ov[MAX_PATH] = {};
+        if (GetEnvironmentVariableA("GTMF_COOP_USER_OPTS_OVERRIDE", ov, sizeof(ov)) > 0 && ov[0] &&
+            GetFileAttributesA(ov) != INVALID_FILE_ATTRIBUTES) {
+            if (!g_logged_opts_redirect.exchange(true)) {
+                LOG_INFO("Redirected Client user_opts.cfgpack read ('%s' -> '%s')", lpFileName, ov);
+            }
+            lpFileName = ov;
+        }
+    }
+    return orig_fn
+        ? orig_fn(lpFileName, dwDesiredAccess, dwShareMode, lpSec, dwDisp, dwFlags, hTpl)
+        : ::CreateFileA(lpFileName, dwDesiredAccess, dwShareMode, lpSec, dwDisp, dwFlags, hTpl);
+}
+
+HANDLE WINAPI Detour_ShellCreateFileA(LPCSTR fn, DWORD acc, DWORD sh, LPSECURITY_ATTRIBUTES sa, DWORD disp, DWORD fl, HANDLE tpl) {
+    return Detour_CreateFileA_Impl(fn, acc, sh, sa, disp, fl, tpl, g_orig_ShellCreateFileA);
+}
+
+HANDLE WINAPI Detour_MainCreateFileA(LPCSTR fn, DWORD acc, DWORD sh, LPSECURITY_ATTRIBUTES sa, DWORD disp, DWORD fl, HANDLE tpl) {
+    return Detour_CreateFileA_Impl(fn, acc, sh, sa, disp, fl, tpl, g_orig_MainCreateFileA);
+}
 
 // SEH-guarded plain-C engine readers (zero C++ unwind objects inside __try!)
 static bool seh_read_camera_and_map(void* intereff, float out_vp[16], float out_eye[3], bool* out_map_open) {
@@ -529,6 +685,32 @@ static void update_diegetic_coop_scene(void* intereff, HWND hwnd) {
     bool map_open = false;
     if (!seh_read_camera_and_map(intereff, vp, eye, &map_open)) return;
 
+    // Self-healing camera underground guard: detect & log if 3D camera eye ever drops below terrain
+    // (e.g. after End-Placement unit reload), and gently lift back above ground if trapped >= 3 frames!
+    if (!map_open && std::isfinite(eye[0]) && std::isfinite(eye[2])) {
+        float gy = 0.0f;
+        if (seh_get_ground_height(intereff, eye[0], eye[2], &gy) && std::isfinite(gy)) {
+            if (!std::isfinite(eye[1]) || eye[1] < gy - 0.75f) {
+                g_cam_underground_frames++;
+                uint64_t now_cam = GetTickCount64();
+                if (g_cam_underground_frames >= 3 && (now_cam - g_last_cam_rescue_ms) >= 2000) {
+                    g_last_cam_rescue_ms = now_cam;
+                    CamDiagInfo info{};
+                    bool ok = seh_inspect_and_rescue_camera(intereff, gy, true, &info);
+                    LOG_WARN("Camera UNDERGROUND detected & rescued (ok=%d): eye=(%.1f,%.1f,%.1f) ground_y=%.1f look=(%.1f,%.1f,%.1f) att=%p mode=%u interp=%u",
+                             ok ? 1 : 0, eye[0], eye[1], eye[2], gy,
+                             info.look[0], info.look[1], info.look[2],
+                             info.attached_obj, static_cast<unsigned>(info.mode433), info.interp50c);
+                    g_cam_underground_frames = 0;
+                }
+            } else {
+                g_cam_underground_frames = 0;
+            }
+        }
+    } else {
+        g_cam_underground_frames = 0;
+    }
+
     float inv_vp[16] = {};
     bool has_inv = invert_mat4(vp, inv_vp);
     float look[3] = {eye[0], eye[1], eye[2]};
@@ -728,7 +910,6 @@ HWND WINAPI Detour_MainGetFocus() {
 // Instead of resizing HWND post-init inside Present (which mismatches D3D11
 // depth buffer size & triggers Steam Overlay WndProc recursion), we report
 // the virtual half-monitor geometry BEFORE i_window & i_render initialize!
-std::atomic<bool> g_is_tacgame{false};
 std::atomic<bool> g_has_winpos{false};
 RECT              g_winpos_rect{0, 0, 1280, 960};
 int               g_winpos_x = 0, g_winpos_y = 0, g_winpos_w = 1280, g_winpos_h = 960;
@@ -1167,8 +1348,13 @@ MsvcpQpc_t g_orig_BasicGameMsvcpQpc = nullptr;
 MsvcpQpc_t g_orig_AdvInterfMsvcpQpc = nullptr;
 
 int64_t __cdecl Detour_DeterministicMsvcpQpc(MsvcpQpc_t orig_fn) {
-    if (g_path_lockstep_barrier.load() && GetCurrentThreadId() == g_path_thread_id.load()) {
-        return g_path_fake_qpc.load();
+    if (GetCurrentThreadId() == g_path_thread_id.load()) {
+        if (g_path_lockstep_barrier.load()) {
+            return g_path_fake_qpc.load();
+        }
+        // CRITICAL: When PathThread is NOT parked under our lockstep barrier (e.g. after peer disconnect),
+        // it MUST see real wall-clock QPC or std::this_thread::sleep_for(10ms) spins forever on frozen sim time!
+        return orig_fn ? orig_fn() : 0;
     }
     if (g_outer_lockstep_armed.load()) {
         static int64_t s_freq = []() {
@@ -1527,6 +1713,15 @@ void __fastcall Detour_SetBattleSeed(void* objman, uint32_t seed) {
         } else {
             LOG_WARN("Client timed out waiting for Host BattleSeedSync; keeping local seed 0x%08X", seed);
         }
+        // Also patch any pre-cached in-memory AZCF user_opts.cfgpack buffer in i_filesys with Host's sim opts!
+        proto::SimOptsPayload host_opts{};
+        if (coop::LockstepManager::instance().has_synced_sim_opts(host_opts)) {
+            std::string rel_opts = resolve_active_user_opts_relpath();
+            int found_keys = 0;
+            int patched_keys = seh_patch_inmemory_user_opts(objman, rel_opts.c_str(), &host_opts, &found_keys);
+            LOG_INFO("Client in-memory user_opts sync ('%s'): found=%d patched=%d (mask=0x%03X)",
+                     rel_opts.c_str(), found_keys, patched_keys, host_opts.valid_mask);
+        }
     } else {
         LOG_INFO("DT1 SetBattleSeed observed: 0x%08X (objman=%p)", seed, objman);
     }
@@ -1751,7 +1946,7 @@ uint8_t __fastcall Detour_ReadTrackFrame(uint8_t* ts, void* timer) {
 void arm_outer_lockstep_if_ready() {
     if (!g_base_main || !g_adv_interf || g_outer_lockstep_armed.load()) return;
     auto snap = coop::LockstepManager::instance().get_hud_snapshot();
-    if (snap.bridge_connected) {
+    if (snap.bridge_connected && !snap.peer_dropped_mid_battle) {
         auto get_ts = reinterpret_cast<GetTrackState_t>(g_base_main + rva::MAIN_GET_TRACK_STATE);
         uint8_t* ts = get_ts();
         uintptr_t empty_vec[3] = {0, 0, 0};
@@ -1791,8 +1986,15 @@ void engage_path_lockstep_barrier() {
         if (g_path_done_ev) {
             DWORD wr = WaitForSingleObject(g_path_done_ev, 5000);
             uint32_t p3c8 = pm ? *reinterpret_cast<volatile uint32_t*>(pm + 0x3C8) : 0;
-            LOG_INFO("Engaged Path thread lockstep barrier (park_wait=%s, pm+3C8=%u)",
-                     wr == WAIT_OBJECT_0 ? "OK" : "TIMEOUT", p3c8);
+            if (wr == WAIT_OBJECT_0) {
+                LOG_INFO("Engaged Path thread lockstep barrier (park_wait=OK, pm+3C8=%u)", p3c8);
+            } else {
+                // CRITICAL: Never leave g_path_lockstep_barrier=true after TIMEOUT or Detour_CtrltimerTick
+                // will hang 2s+ per turn waiting on g_path_done_ev!
+                g_path_lockstep_barrier.store(false);
+                if (g_path_go_ev) SetEvent(g_path_go_ev);
+                LOG_ERROR("Path thread lockstep barrier TIMEOUT (pm+3C8=%u) -> aborted barrier cleanly to prevent freeze!", p3c8);
+            }
         }
     }
 }
@@ -1949,7 +2151,11 @@ void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
         for (int pass = 0; pass < 32; ++pass) {
             ResetEvent(g_path_done_ev);
             SetEvent(g_path_go_ev);
-            WaitForSingleObject(g_path_done_ev, 2000);
+            if (WaitForSingleObject(g_path_done_ev, 2000) != WAIT_OBJECT_0) {
+                LOG_ERROR("Path thread drain TIMEOUT on pass %d -> releasing barrier cleanly to prevent freeze!", pass);
+                release_path_lockstep_barrier();
+                break;
+            }
             if (!pm) break;
             auto* cs = reinterpret_cast<CRITICAL_SECTION*>(pm + 0x0F0);
             EnterCriticalSection(cs);
@@ -2143,8 +2349,9 @@ void __fastcall Detour_InterfUpdate(void* intereff, float dt) {
     }
     auto& ls = coop::LockstepManager::instance();
     auto snap = ls.get_hud_snapshot();
-    if (!snap.bridge_connected && g_outer_lockstep_armed.load()) {
-        // User disconnected Co-op from F6 menu or bridge exited -> unpark PathThread & restore SP clock!
+    if ((!snap.bridge_connected || snap.peer_dropped_mid_battle) && g_outer_lockstep_armed.load()) {
+        // User disconnected Co-op from F6 menu, bridge exited, OR partner dropped mid-battle ->
+        // unpark PathThread & restore native Single-Player clock cleanly (zero freeze/crash)!
         disarm_outer_lockstep_for_sp();
     } else if (g_path_lockstep_barrier.load() && ls.has_lockstep_ever_activated() && !ls.is_lockstep_active()) {
         // Peer disconnected mid-battle -> immediately unpark PathThread so adv_game never hangs 30s!
@@ -2335,6 +2542,9 @@ bool install_all_hooks(bool& out_is_tacgame) {
             reinterpret_cast<void*>(&Detour_SetBattleSeed), 15);
         hook_iat_createprocess(h_shell);
         if (out_is_tacgame) {
+            hook_iat_entry(h_shell, "KERNEL32.dll", "CreateFileA",
+                           reinterpret_cast<void*>(&Detour_ShellCreateFileA),
+                           reinterpret_cast<void**>(&g_orig_ShellCreateFileA));
             hook_iat_entry(h_shell, "api-ms-win-crt-utility-l1-1-0.dll", "rand",
                            reinterpret_cast<void*>(&Detour_BaseShellRand),
                            reinterpret_cast<void**>(&g_orig_BaseShellRand));
@@ -2375,6 +2585,9 @@ bool install_all_hooks(bool& out_is_tacgame) {
                        reinterpret_cast<void*>(&Detour_MainGetKeyboardState),
                        reinterpret_cast<void**>(&g_orig_MainGetKeyboardState));
         if (out_is_tacgame) {
+            hook_iat_entry(h_main, "KERNEL32.dll", "CreateFileA",
+                           reinterpret_cast<void*>(&Detour_MainCreateFileA),
+                           reinterpret_cast<void**>(&g_orig_MainCreateFileA));
             hook_iat_entry(h_main, "KERNEL32.dll", "QueryPerformanceCounter",
                            reinterpret_cast<void*>(&Detour_BaseMainQPC),
                            reinterpret_cast<void**>(&g_orig_BaseMainQPC));
