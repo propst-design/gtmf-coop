@@ -40,6 +40,7 @@ namespace rva {
     // adv_game.codelib
     constexpr uintptr_t GAME_SQUAD_VOICE_TICK     = 0x06F820; // stolen = 15 bytes (cosmetic squad voice banter)
     constexpr size_t    GAME_DIVISIONS_OFF_LCG    = 0x0308;   // i_divisions main simulation LCG state0
+    constexpr uintptr_t GAME_PILEFF_TICK          = 0x0FC1D0; // stolen = 17 bytes (i_pileff::tick - per-frame track link clear)
     constexpr uintptr_t GAME_ANIMCH_UPDATE        = 0x10C7A0; // stolen = 16 bytes (zero camera LOD pose period)
     constexpr uintptr_t GAME_AIMAP_THREAD_PROC    = 0x116C70; // _beginthreadex -> 0 forces sync main-thread fallback
     constexpr uintptr_t GAME_PATH_THREAD_ENTRY    = 0x169270; // captures PathManager* + thread ID for lockstep barrier

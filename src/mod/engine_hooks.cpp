@@ -134,6 +134,7 @@ hook::InlineHook g_hk_end_placement;
 hook::InlineHook g_hk_start_battle;
 hook::InlineHook g_hk_interf_update;
 hook::InlineHook g_hk_interf_ui_timer;
+hook::InlineHook g_hk_pileff_tick;
 hook::InlineHook g_hk_animch_update;
 hook::InlineHook g_hk_hider_tick;
 hook::InlineHook g_hk_cursor_thunk;
@@ -215,6 +216,7 @@ using SerializePhase_t = void(__fastcall*)(void* intereff, uint8_t is_end_placem
 using PhaseFn_t        = uint8_t(__fastcall*)(void* intereff);
 using InterfUpdate_t    = void(__fastcall*)(void* intereff, float dt);
 using InterfUiTimer_t   = void(__fastcall*)(void* intereff, float dt, uint8_t force);
+using PileffTick_t      = void(__fastcall*)(void* pileff, void* tick_ev);
 using AnimchUpdate_t    = void(__fastcall*)(void* animch, float dt);
 using FloatTick_t       = void(__fastcall*)(void* self, float dt);
 
@@ -2308,6 +2310,18 @@ void __fastcall Detour_InputTick(void* inp, float dt) {
     orig(inp, dt);
 }
 
+void __fastcall Detour_PileffTick(void* pileff, void* tick_ev) {
+    // i_pileff::tick clears all caterpillar track link render buffers every outer render frame,
+    // while adv_physic only re-submits track link matrices inside ctrl_tick.
+    // On render-only wait frames (tl_frame_had_turn == false), skip clearing so tracks remain
+    // solidly rendered at full 60-144 FPS instead of flickering/phasing at 20 Hz!
+    if (g_outer_lockstep_armed.load() && !tl_frame_had_turn) {
+        return;
+    }
+    auto orig = reinterpret_cast<PileffTick_t>(g_hk_pileff_tick.trampoline);
+    orig(pileff, tick_ev);
+}
+
 void __fastcall Detour_AnimchUpdate(void* animch, float dt) {
     g_animch = animch;
     if (g_outer_lockstep_armed.load() && animch) {
@@ -2670,6 +2684,10 @@ bool install_all_hooks(bool& out_is_tacgame) {
                        reinterpret_cast<void*>(&Detour_AdvGameBeginThreadEx),
                        reinterpret_cast<void**>(&g_orig_AdvGameBeginThreadEx));
         ok &= hook::install_inline(
+            g_hk_pileff_tick,
+            reinterpret_cast<void*>(g_adv_game + rva::GAME_PILEFF_TICK),
+            reinterpret_cast<void*>(&Detour_PileffTick), 17);
+        ok &= hook::install_inline(
             g_hk_animch_update,
             reinterpret_cast<void*>(g_adv_game + rva::GAME_ANIMCH_UPDATE),
             reinterpret_cast<void*>(&Detour_AnimchUpdate), 16);
@@ -2751,6 +2769,7 @@ void remove_all_hooks() {
     hook::remove_inline(g_hk_cursor_thunk);
     hook::remove_inline(g_hk_hider_tick);
     hook::remove_inline(g_hk_camera_tick);
+    hook::remove_inline(g_hk_pileff_tick);
     hook::remove_inline(g_hk_animch_update);
     hook::remove_inline(g_hk_interf_update);
     hook::remove_inline(g_hk_start_battle);
