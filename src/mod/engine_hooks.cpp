@@ -536,7 +536,7 @@ static void update_diegetic_coop_scene(void* intereff, HWND hwnd) {
         raycast_ndc_to_terrain(intereff, vp, inv_vp, eye, 0.0f, 0.0f, look);
     }
 
-    // Notify attached gameplay plugins (e.g. gtmf-trench-dig) on main UI/sim thread
+    // Notify attached gameplay plugins on main UI/sim thread
     bool win_focused = (hwnd && get_real_fg_hwnd() == hwnd);
     plugin_host::notify_frame_update(intereff, g_battle_phase_started.load(), lockstep_on,
                                      overlay::is_menu_open(), win_focused);
@@ -1347,7 +1347,7 @@ uint32_t __fastcall Detour_ObjmanSimTickMark(void* objman, uint8_t is_begin, dou
     if (!is_begin) {
         tl_last_dt1_hash = ret;
         tl_got_dt1_hash = true;
-        // Track exact simulation time delta in offline Single-Player for pause/speed-accurate trench digging
+        // Track exact simulation time delta in offline Single-Player for pause/speed-accurate plugin ticks
         if (!g_outer_lockstep_armed.load() && sim_time > 0.0) {
             if (sim_time > 0.05) {
                 g_battle_phase_started.store(true);
@@ -1827,7 +1827,7 @@ void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
     arm_outer_lockstep_if_ready();
     auto& ls = coop::LockstepManager::instance();
     if (!g_outer_lockstep_armed.load()) {
-        // Offline / Single-Player mode: completely untouched (+ passive DT1 diagnostics & SP trench dig ticks)
+        // Offline / Single-Player mode: completely untouched (+ passive DT1 diagnostics & SP plugin ticks)
         tl_got_dt1_hash = false;
         orig(ct, real_dt, arg3);
         if (g_intereff) {

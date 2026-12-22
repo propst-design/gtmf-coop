@@ -979,7 +979,7 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
     push_rect(0.0f, 0.0f, sw, sh, 0.02f, 0.03f, 0.025f, 0.52f * a, sw, sh);
 
     float mw = 640.0f;
-    float mh = plugin_host::has_plugins() ? 566.0f : 492.0f;
+    float mh = plugin_host::has_battle_tab_plugins() ? 566.0f : 492.0f;
     if (mw > sw - 28.0f) mw = sw - 28.0f;
     if (mh > sh - 28.0f) mh = sh - 28.0f;
     float mx = (sw - mw) * 0.5f;
@@ -1208,9 +1208,9 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
             coop::LockstepManager::instance().request_speed_set(200);
         }
 
-        // Optional attached gameplay plugin slots (e.g. gtmf-trench-dig)
+        // Optional attached gameplay plugin slots
         float bny = cy + 294.0f;
-        if (plugin_host::has_plugins()) {
+        if (plugin_host::has_battle_tab_plugins()) {
             GtmfOverlayDrawV1 pdraw = make_plugin_draw(sw, sh);
             float ph_used = plugin_host::render_battle_tab_slots(
                 &pdraw, cx, bny, cw, a,
@@ -1265,15 +1265,14 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
 
         // Hotkey reference box
         float hy = cy + 228.0f;
-        push_rect(cx, hy, cw, 144.0f, 0.05f, 0.07f, 0.06f, 0.90f * a, sw, sh);
-        push_border(cx, hy, cw, 144.0f, 1.0f, 0.30f, 0.36f, 0.28f, 0.80f * a, sw, sh);
+        push_rect(cx, hy, cw, 126.0f, 0.05f, 0.07f, 0.06f, 0.90f * a, sw, sh);
+        push_border(cx, hy, cw, 126.0f, 1.0f, 0.30f, 0.36f, 0.28f, 0.80f * a, sw, sh);
         push_text(cx + 12.0f, hy + 10.0f, 1.25f, "QUICK HOTKEY REFERENCE", 0.94f, 0.76f, 0.28f, a, sw, sh);
         push_text(cx + 12.0f, hy + 32.0f, 1.15f, "F6             : OPEN / CLOSE THIS CO-OP MENU", 0.86f, 0.90f, 0.84f, a, sw, sh);
         push_text(cx + 12.0f, hy + 50.0f, 1.15f, "F8             : TOGGLE DEPLOYMENT READY-UP", 0.86f, 0.90f, 0.84f, a, sw, sh);
         push_text(cx + 12.0f, hy + 68.0f, 1.15f, "F9 / F10       : TOGGLE HUD  |  CO-OP PAUSE (CTRL+F10 SPEED)", 0.86f, 0.90f, 0.84f, a, sw, sh);
         push_text(cx + 12.0f, hy + 86.0f, 1.15f, "ALT+LMB/RMB/E  : MOVE / ENEMY / DEFEND TACTICAL PING", 0.86f, 0.90f, 0.84f, a, sw, sh);
         push_text(cx + 12.0f, hy + 104.0f, 1.15f, "ALT+T          : CLAIM / RELEASE SELECTED PLATOON", 0.86f, 0.90f, 0.84f, a, sw, sh);
-        push_text(cx + 12.0f, hy + 122.0f, 1.15f, "ALT+D          : DIG 2-STAGE TRENCH (SELECTED INFANTRY)", 0.94f, 0.84f, 0.42f, a, sw, sh);
     }
 
     // Footer status / toast bar

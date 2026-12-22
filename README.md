@@ -10,7 +10,7 @@ Zero vanilla game files are permanently modified. Single-Player works completely
 
 ## Install (Ready-to-Play Release)
 
-1. Download **`gtmf-coop-v0.1.1.zip`** from the [Releases](../../releases) page.
+1. Download **`gtmf-coop-v0.1.3.zip`** from the [Releases](../../releases) page.
 2. Extract its contents directly into your **`Graviteam Tactics Mius-Front`** game folder (the folder containing `starter_x64.exe`).
 3. Click **Play** in Steam as normal!
 
@@ -83,9 +83,7 @@ Automatically managed by the in-game `F6` menu (stored in the game root next to 
 
 - **Logs**: Written to `gtmf_coop\logs\` (`bridge_slot*.log`, `mod_slot*.log`).
 - **Single-Player**: Launch the game normally through Steam without clicking Host/Join. The mod stays dormant, preserves full native multithreading, and keeps the HUD hidden.
-- **Companion Mods (Separate Repos)**:
-  - **[gtmf-trench-dig](https://github.com/propst-design/gtmf-trench-dig)** — Mid-battle 2-stage infantry trench digging (`Alt+D`), automatically attaches to `gtmf-coop`'s plugin host ABI for deterministic lockstep co-op sync (and also works standalone in Single-Player!).
-  - **[gtmf-tiger2](https://github.com/propst-design/gtmf-tiger2)** — Playable **Pz.Kpfw. VI Ausf. B "Tiger II"** heavy tank addon (works in Single-Player and Co-op when installed on both PCs).
+- **Plugin Host ABI v1**: Exposes a generic runtime C ABI (`gtmf_coop_get_plugin_api`) so independent gameplay mods can optionally share engine hooks and sync custom events over lockstep without interfering with Co-op.
 - **Clean Uninstall**: Run **`uninstall_coop.bat`** (or `gtmf_coop\uninstall.bat`) or simply delete `dinput8.dll`, `gtmf_coop_bridge.exe`, and `gtmf_coop.ini` from your game folder.
 
 ---

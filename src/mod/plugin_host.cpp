@@ -16,6 +16,7 @@ std::mutex                        g_mtx;
 std::vector<GtmfPluginCallbacksV1> g_plugins;
 std::atomic<uintptr_t>            g_cached_adv_game{0};
 std::atomic<uint32_t>             g_plugin_count{0};
+std::atomic<uint32_t>             g_battle_tab_plugin_count{0};
 
 bool api_register_plugin(const GtmfPluginCallbacksV1* cb) {
     if (!cb || cb->abi_version != GTMF_PLUGIN_ABI_V1) return false;
@@ -27,6 +28,9 @@ bool api_register_plugin(const GtmfPluginCallbacksV1* cb) {
         }
         g_plugins.push_back(*cb);
         g_plugin_count.store(static_cast<uint32_t>(g_plugins.size()));
+        if (cb->on_render_battle_tab) {
+            g_battle_tab_plugin_count.fetch_add(1);
+        }
     }
     LOG_INFO("Plugin attached to gtmf-coop host ABI v1: '%s' (magic=0x%08X)",
              cb->name ? cb->name : "(unnamed)", cb->event_magic);
@@ -126,6 +130,10 @@ bool dispatch_committed_event(void* intereff, const uint8_t* data, uint32_t len)
 
 bool has_plugins() {
     return g_plugin_count.load() > 0;
+}
+
+bool has_battle_tab_plugins() {
+    return g_battle_tab_plugin_count.load() > 0;
 }
 
 void render_world_overlays(const GtmfOverlayDrawV1* draw, bool is_tacgame) {

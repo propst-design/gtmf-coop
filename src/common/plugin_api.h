@@ -1,9 +1,9 @@
 #pragma once
 #include <cstdint>
 
-// Stable C ABI v1 allowing standalone GTMF mods (such as gtmf-trench-dig)
+// Stable C ABI v1 allowing standalone GTMF gameplay mods
 // to attach to gtmf-coop (dinput8.dll) at runtime for deterministic lockstep
-// event sync, shared Steam-Overlay-safe D3D11 rendering, and F6 menu slots
+// event sync and shared Steam-Overlay-safe D3D11 rendering
 // with zero duplicate inline hooks and zero filename collisions.
 
 constexpr uint32_t GTMF_PLUGIN_ABI_V1 = 1;
@@ -29,7 +29,7 @@ struct GtmfOverlayDrawV1 {
 struct GtmfPluginCallbacksV1 {
     uint32_t    abi_version;   // Must be GTMF_PLUGIN_ABI_V1
     uint32_t    event_magic;   // 4-byte magic prefix for custom lockstep events (0 if unused)
-    const char* name;          // Short display name (e.g. "Trench Digging")
+    const char* name;          // Short display name (e.g. "My Gameplay Mod")
 
     // Called once per tactical battle when adv_game.codelib is bound (or immediately on register if already bound)
     void (*on_battle_init)(uintptr_t adv_game_base);
