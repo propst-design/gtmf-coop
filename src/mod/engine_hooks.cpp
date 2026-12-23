@@ -3,6 +3,7 @@
 #include "diag_capture.h"
 #include "overlay.h"
 #include "place_sync.h"
+#include "approx_math.h"
 #include "smooth_units.h"
 #include "plugin_host.h"
 #include "../common/azcf_opts.h"
@@ -172,6 +173,7 @@ hook::InlineHook g_hk_fader_tick;
 hook::InlineHook g_hk_cursor_thunk;
 hook::InlineHook g_hk_camera_tick;
 hook::InlineHook g_hk_mapeff_tick;
+hook::InlineHook g_hk_order_paths;
 hook::InlineHook g_hk_input_tick;
 hook::InlineHook g_hk_audio_on_activate;
 hook::InlineHook g_hk_audio_tick;
@@ -1841,6 +1843,7 @@ void __fastcall Detour_ThreadPoolInit(void* pool, uint32_t num_threads) {
         if (HMODULE h_physic = GetModuleHandleA("adv_physic.codelib")) {
             apply_physic_ptrhash_patches(reinterpret_cast<uintptr_t>(h_physic));
         }
+        approx_math::apply();
         LOG_INFO("ThreadPoolInit intercepted: requested=%u -> forcing 1 thread for Co-op determinism", num_threads);
         orig(pool, 1);
     } else {
@@ -2474,6 +2477,16 @@ void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
     }
 }
 
+// The engine never gives orders during deployment, so it draws their paths without checking that the drawing exists yet
+// and crashes both PCs when a synced order arrives early. Only the drawing is skipped; the order itself still runs.
+void __fastcall Detour_OrderPaths(void* intereff) {
+    const auto* p = static_cast<const uint8_t*>(intereff);
+    int id;
+    memcpy(&id, p + rva::INTERF_OFF_PATHS_ID + 4 * (p[rva::INTERF_OFF_PATHS_FLIP] & 1), 4);
+    if (id == -1) return;
+    reinterpret_cast<void(__fastcall*)(void*)>(g_hk_order_paths.trampoline)(intereff);
+}
+
 int __fastcall Detour_IssueOrder(void* intereff, uint8_t play_snd, void* ord, void* units, void* mods, uint8_t f1, uint8_t f2) {
     g_intereff = intereff;
     ensure_tactics_vt_hooked(intereff);
@@ -3027,6 +3040,7 @@ bool install_all_hooks(bool& out_is_tacgame) {
     if (h_physic && out_is_tacgame) {
         if (coop::LockstepManager::instance().get_hud_snapshot().bridge_connected) {
             apply_physic_ptrhash_patches(reinterpret_cast<uintptr_t>(h_physic));
+            approx_math::apply();
         }
         hook_iat_entry(h_physic, "KERNEL32.dll", "GetTickCount",
                        reinterpret_cast<void*>(&Detour_AdvPhysicGetTickCount),
@@ -3174,6 +3188,10 @@ bool install_all_hooks(bool& out_is_tacgame) {
             reinterpret_cast<void*>(g_adv_interf + rva::INTERF_FRAME_UPDATE),
             reinterpret_cast<void*>(&Detour_InterfUpdate), 18);
         ok &= hook::install_inline(
+            g_hk_order_paths,
+            reinterpret_cast<void*>(g_adv_interf + rva::INTERF_ORDER_PATHS),
+            reinterpret_cast<void*>(&Detour_OrderPaths), 15);
+        ok &= hook::install_inline(
             g_hk_mapeff_tick,
             reinterpret_cast<void*>(g_adv_interf + rva::INTERF_MAPEFF_TICK),
             reinterpret_cast<void*>(&Detour_MapeffTick), 15);
@@ -3195,6 +3213,7 @@ void remove_all_hooks() {
         *reinterpret_cast<uint8_t*>(ts + 0x04)  = 0;
     }
     remove_physic_ptrhash_patches();
+    approx_math::remove();
     unhook_env_pop_turret_vtable(g_base_main);
     hook::remove_inline(g_hk_squad_voice_tick);
     g_squad_voice_lcg_init = false;
@@ -3208,6 +3227,7 @@ void remove_all_hooks() {
     hook::remove_inline(g_hk_audio_on_activate);
     hook::remove_inline(g_hk_input_tick);
     hook::remove_inline(g_hk_mapeff_tick);
+    hook::remove_inline(g_hk_order_paths);
     hook::remove_inline(g_hk_interf_ui_timer);
     hook::remove_inline(g_hk_cursor_thunk);
     hook::remove_inline(g_hk_hider_tick);

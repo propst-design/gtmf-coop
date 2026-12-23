@@ -10,7 +10,7 @@ Zero vanilla game files are permanently modified. Single-Player works completely
 
 ## Install (Ready-to-Play Release)
 
-1. Download **`gtmf-coop-v0.4.1.zip`** from the [Releases](../../releases) page.
+1. Download **`gtmf-coop-v0.4.2.zip`** from the [Releases](../../releases) page.
 2. Extract its contents directly into your **`Graviteam Tactics Mius-Front`** game folder (the folder containing `starter_x64.exe`).
 3. Click **Play** in Steam as normal!
 
@@ -84,6 +84,8 @@ build.bat
 Outputs `dinput8.dll` and `gtmf_coop_bridge.exe` into `gtmf_coop\build\` and copies them into the parent game root folder.
 
 ---
+
+**Different CPUs:** the game uses fast approximate maths instructions whose results differ between AMD and Intel. In co-op, the mod replaces all 625 of them in the battle code with exact maths, so both PCs calculate the same battle. This happens in memory only; no game file changes.
 
 ## Configuration (`gtmf_coop.ini`)
 

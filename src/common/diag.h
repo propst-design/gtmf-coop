@@ -15,7 +15,7 @@
 
 namespace gtmf::diag {
 
-constexpr const char* MOD_VERSION = "0.4.1";
+constexpr const char* MOD_VERSION = "0.4.2";
 
 enum Kind : uint8_t { K_RNG = 0, K_SQUAD = 1, K_VEHICLE = 2, K_SOLDIER = 3, K_COUNT = 4 };
 constexpr uint32_t MASK_UNITS = (1u << K_SQUAD) | (1u << K_VEHICLE) | (1u << K_SOLDIER); // where units stand
@@ -347,8 +347,8 @@ inline std::vector<std::string> compare_env(const EnvInfo& me, const EnvInfo& pe
     cmp("co-op mod version", str(me.version, sizeof(me.version)), str(peer.version, sizeof(peer.version)));
     cmp("CPU", str(me.cpu, sizeof(me.cpu)), str(peer.cpu, sizeof(peer.cpu)));
     cmp("plugins", str(me.plugins, sizeof(me.plugins)), str(peer.plugins, sizeof(peer.plugins)));
-    cmp("rsqrtss results", fmt("%08X", me.rsqrt_hash), fmt("%08X", peer.rsqrt_hash));
-    cmp("rcpss results", fmt("%08X", me.rcp_hash), fmt("%08X", peer.rcp_hash));
+    cmp("rsqrtss results (harmless, co-op uses exact maths instead)", fmt("%08X", me.rsqrt_hash), fmt("%08X", peer.rsqrt_hash));
+    cmp("rcpss results (harmless, co-op uses exact maths instead)", fmt("%08X", me.rcp_hash), fmt("%08X", peer.rcp_hash));
     cmp("maths library results", fmt("%08X", me.libm_hash), fmt("%08X", peer.libm_hash));
     cmp("Windows C runtime", fmt("%u.%u.%u.%u", me.ucrt_ver[0] >> 16, me.ucrt_ver[0] & 0xFFFF, me.ucrt_ver[1] >> 16, me.ucrt_ver[1] & 0xFFFF),
         fmt("%u.%u.%u.%u", peer.ucrt_ver[0] >> 16, peer.ucrt_ver[0] & 0xFFFF, peer.ucrt_ver[1] >> 16, peer.ucrt_ver[1] & 0xFFFF));

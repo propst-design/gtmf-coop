@@ -68,6 +68,9 @@ namespace rva {
     constexpr uintptr_t INTERF_ISSUE_BG_ORDER     = 0x13FA0; // stolen = 16 bytes
     constexpr uintptr_t INTERF_ISSUE_ORDER        = 0x143E0; // stolen = 17 bytes
     constexpr uintptr_t INTERF_SERIALIZE_ORDER    = 0x14520; // void (intereff, play_snd, ord, units, mods, f1, f2)
+    constexpr uintptr_t INTERF_ORDER_PATHS        = 0x1FEC0; // stolen = 15; void (intereff): rebuilds the drawn order paths
+    constexpr size_t    INTERF_OFF_PATHS_ID       = 0x364;   // int[2] drawing ids, -1 until the battle interface exists
+    constexpr size_t    INTERF_OFF_PATHS_FLIP     = 0x398;   // bit 0 selects the id in use
     constexpr uintptr_t INTERF_REPLAY_EVENT       = 0x14800; // void (intereff, const void* data, uint32_t size)
     constexpr uintptr_t INTERF_SERIALIZE_PHASE    = 0x15090; // void (intereff, uint8_t is_end_placement)
     constexpr uintptr_t INTERF_DO_END_PLACEMENT   = 0x154F0; // stolen = 16 bytes

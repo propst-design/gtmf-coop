@@ -13,6 +13,10 @@ cl /nologo /std:c++17 /O2 /MD /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /Fo:build\ /Fe
 if errorlevel 1 exit /b 1
 build\diag_test.exe
 if errorlevel 1 exit /b 1
+cl /nologo /std:c++17 /O2 /MD /EHsc /W3 /Fo:build\ /Fe:build\approx_test.exe tests\approx_test.cpp
+if errorlevel 1 exit /b 1
+build\approx_test.exe
+if errorlevel 1 exit /b 1
 
 echo [1/2] Compiling dinput8.dll (GTMF Co-op Mod)...
 cl /nologo /std:c++17 /O2 /MD /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /LD ^
@@ -26,6 +30,7 @@ cl /nologo /std:c++17 /O2 /MD /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /LD ^
    src\mod\diag_capture.cpp ^
    src\mod\place_sync.cpp ^
    src\mod\smooth_units.cpp ^
+   src\mod\approx_math.cpp ^
    src\mod\engine_hooks.cpp ^
    src\mod\overlay.cpp ^
    src\mod\dllmain.cpp ^
