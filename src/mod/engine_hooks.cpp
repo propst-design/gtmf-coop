@@ -3,6 +3,7 @@
 #include "diag_capture.h"
 #include "overlay.h"
 #include "place_sync.h"
+#include "smooth_units.h"
 #include "plugin_host.h"
 #include "../common/azcf_opts.h"
 #include "../common/hook.h"
@@ -2095,6 +2096,7 @@ uint8_t __fastcall Detour_ReadTrackFrame(uint8_t* ts, void* timer) {
     }
 
     if (!g_outer_lockstep_armed.load()) {
+        smooth_units::on_frame(false, false);
         auto orig = reinterpret_cast<ReadTrackFrame_t>(g_hk_read_track_frame.trampoline);
         return orig(ts, timer);
     }
@@ -2106,6 +2108,7 @@ uint8_t __fastcall Detour_ReadTrackFrame(uint8_t* ts, void* timer) {
     if (ls.is_lockstep_active() && ls.pop_next_turn(g_pending_turn)) {
         tl_has_pending_turn = true;
         tl_frame_had_turn   = true;
+        smooth_units::on_frame(true, true);
         g_active_slice.phys_ms   = g_pending_turn.paused ? 0 : g_pending_turn.phys_ms;
         g_active_slice.visual_dt = g_pending_turn.paused ? 0.0f : g_pending_turn.visual_dt;
         g_active_slice.flags     = g_pending_turn.paused ? (g_pending_turn.tick_flags | 4u) : (g_pending_turn.tick_flags & ~4u);
@@ -2128,6 +2131,7 @@ uint8_t __fastcall Detour_ReadTrackFrame(uint8_t* ts, void* timer) {
     // Waiting for peer or between 50ms lockstep steps: ZERO outer frame_dt, ZERO ctrl_tick!
     tl_has_pending_turn = false;
     tl_frame_had_turn   = false;
+    smooth_units::on_frame(ls.is_lockstep_active(), false);
     *reinterpret_cast<float*>(ts + 0x0C)    = 0.0f;
     *reinterpret_cast<uint32_t*>(ts + 0x10) = 0;
     *reinterpret_cast<uint32_t*>(ts + 0x60) = 0;
@@ -2512,6 +2516,7 @@ void __fastcall Detour_CameraTick(void* cam, float dt) {
     if (g_outer_lockstep_armed.load()) {
         dt = g_real_render_dt.load();
     }
+    smooth_units::before_camera_tick(cam);
     auto orig = reinterpret_cast<FloatTick_t>(g_hk_camera_tick.trampoline);
     orig(cam, dt);
 }
@@ -2585,11 +2590,14 @@ void __fastcall Detour_PileffTick(void* pileff, void* tick_ev) {
     // while adv_physic only re-submits track link matrices inside ctrl_tick.
     // On render-only wait frames (tl_frame_had_turn == false), skip clearing so tracks remain
     // solidly rendered at full 60-144 FPS instead of flickering/phasing at 20 Hz!
-    if (g_outer_lockstep_armed.load() && !tl_frame_had_turn) {
+    // With unit smoothing on, clear them every frame and draw the last turn's links along the gliding hull instead.
+    const bool wait_frame = g_outer_lockstep_armed.load() && !tl_frame_had_turn;
+    if (wait_frame && !smooth_units::active()) {
         return;
     }
     auto orig = reinterpret_cast<PileffTick_t>(g_hk_pileff_tick.trampoline);
     orig(pileff, tick_ev);
+    if (wait_frame) smooth_units::resubmit_tracks(pileff);
 }
 
 void __fastcall Detour_AnimchUpdate(void* animch, float dt) {
@@ -3056,6 +3064,8 @@ bool install_all_hooks(bool& out_is_tacgame) {
             g_hk_squad_voice_tick,
             reinterpret_cast<void*>(g_adv_game + rva::GAME_SQUAD_VOICE_TICK),
             reinterpret_cast<void*>(&Detour_SquadVoiceTick), 15);
+        smooth_units::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("basic_render.codelib")),
+                              reinterpret_cast<uintptr_t>(GetModuleHandleA("adv_render.codelib")), g_adv_game, g_basic_game);
     }
     if (h_main && out_is_tacgame) {
         ok &= hook::install_inline(
