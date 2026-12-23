@@ -10,7 +10,7 @@ Zero vanilla game files are permanently modified. Single-Player works completely
 
 ## Install (Ready-to-Play Release)
 
-1. Download **`gtmf-coop-v0.1.11.zip`** from the [Releases](../../releases) page.
+1. Download **`gtmf-coop-v0.2.0.zip`** from the [Releases](../../releases) page.
 2. Extract its contents directly into your **`Graviteam Tactics Mius-Front`** game folder (the folder containing `starter_x64.exe`).
 3. Click **Play** in Steam as normal!
 
@@ -45,7 +45,7 @@ No batch scripts required — launch straight from Steam!
 | Key | Action |
 |---|---|
 | **`F6`** | Open / Close the **In-Game Co-op Control Menu** (`SESSION`, `PRE-BATTLE`, `BATTLE`, `MARKERS & HUD`). |
-| **`F8`** | Toggle **Deploy Ready** during deployment (or click native Start Battle / menu button). Battle starts synchronously once both players are ready. |
+| **`F8`** | Toggle **Deploy Ready** during deployment (or click native Start Battle / menu button). Battle starts synchronously once both players are ready and their squads match. |
 | **`F9`** | Show / Hide the Co-op HUD overlay (hidden automatically in offline Single-Player). |
 | **`F10`** | Toggle **Co-op Pause** (native game Pause / `Enter` / `F11` also syncs automatically). |
 | **`Ctrl + F10`** | Cycle **Co-op Game Speed** (`0.5x` / `1.0x` / `2.0x`). Native `+`/`-` speed controls also sync. |
@@ -53,6 +53,8 @@ No batch scripts required — launch straight from Steam!
 | **`Alt + Right Click`** | Drop an **ENEMY / ALERT** tactical ping (red-amber) visible on both screens. |
 | **`Alt + Middle Click` / `Alt + E`** | Drop a **DEFEND / SUPPORT** tactical ping (emerald) visible on both screens. |
 | **`Alt + T`** | Toggle soft **Platoon Claim** badge (`[H] HOST` / `[C] CLIENT`) on your currently selected platoon(s). |
+
+**Deployment is shared:** either player can place, turn and arrange squads (including the formation, ambush, turn and mount/dismount controls), and both see every move. Before the battle starts, the mod checks that every unit stands in the same place on both PCs. If not, the start is held and the HUD says `SQUADS DIFFER`; move the squads concerned, or have both players ready up again to start anyway.
 
 Both players share command of the same side vs. AI, have completely independent cameras and 2D tactical map (`M`) views, and automatically see diegetic markers for each other's camera reticle, selected units, recent orders, claimed platoons, and tactical pings (all individually toggleable in the `F6 -> MARKERS & HUD` tab).
 
@@ -64,7 +66,7 @@ Every co-op battle writes a short plain-text report on both PCs:
 
 `Graviteam Tactics Mius-Front\gtmf_coop\logs\desync_report_slot0.txt`
 
-It compares the two PCs (CPU, game build, plugins, maths results), then every turn compares squads, vehicles, soldiers and random numbers, including during deployment. It names the first thing that differed and the turn it happened. Either player's report is enough. **Copy it before the next battle, which overwrites it.** Both PCs need v0.1.9 or newer for the report, and v0.1.11 or newer for the camera desync fix.
+It compares the two PCs (CPU, game build, plugins, maths results), then every turn compares squads, vehicles, soldiers and random numbers, including during deployment. It names the first thing that differed and the turn it happened. Either player's report is enough. **Copy it before the next battle, which overwrites it.** Both PCs need v0.1.9 or newer for the report, and both need v0.2.0 or newer to play together, because older versions do not understand shared deployment.
 
 ---
 

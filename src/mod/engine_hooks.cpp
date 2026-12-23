@@ -2,6 +2,7 @@
 #include "lockstep.h"
 #include "diag_capture.h"
 #include "overlay.h"
+#include "place_sync.h"
 #include "plugin_host.h"
 #include "../common/azcf_opts.h"
 #include "../common/hook.h"
@@ -2275,6 +2276,9 @@ void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
             if (plugin_host::dispatch_committed_event(g_intereff, ev.data(), static_cast<uint32_t>(ev.size()))) {
                 continue;
             }
+            if (place_sync::dispatch(g_intereff, ev.data(), static_cast<uint32_t>(ev.size()), g_battle_phase_started.load())) {
+                continue;
+            }
             if (ev.size() >= 8) {
                 uint32_t kind = 0;
                 memcpy(&kind, ev.data(), 4);
@@ -2616,6 +2620,39 @@ void __fastcall Detour_AnimchUpdate(void* animch, float dt) {
     orig(animch, dt);
 }
 
+// Host only. Once both players are ready, wait until a turn executed after that has been compared on both PCs
+// (so moves still in flight are included), then start only if every unit stands in the same place on both.
+// Readying up again after a refusal starts anyway, so a difference can never trap the players in deployment.
+static bool host_may_start_battle(bool triggered) {
+    static bool s_waiting = false, s_refused = false;
+    static uint32_t s_from_turn = 0;
+    static uint64_t s_since = 0;
+    auto& ls = coop::LockstepManager::instance();
+    if (triggered) {
+        s_waiting = true;
+        s_from_turn = ls.get_hud_snapshot().current_turn;
+        s_since = GetTickCount64();
+    }
+    if (!s_waiting) return false;
+    const auto m = diag_capture::unit_match();
+    if (m.turn < s_from_turn + 10) {
+        if (GetTickCount64() - s_since < 5000) return false;
+        LOG_WARN("Deployment check: no comparison with partner within 5 s (last compared turn %u); starting unchecked", m.turn);
+        s_waiting = false;
+        return true;
+    }
+    s_waiting = false;
+    if (m.differ && !s_refused) {
+        s_refused = true;
+        LOG_WARN("Deployment check FAILED on turn %u: units stand in different places; holding battle start", m.turn);
+        ls.reject_battle_start();
+        return false;
+    }
+    LOG_INFO("Deployment check on turn %u: %s", m.turn, m.differ ? "still different, starting anyway at the players' request" : "both PCs match");
+    s_refused = false;
+    return true;
+}
+
 void __fastcall Detour_InterfUpdate(void* intereff, float dt) {
     if (!g_basic_sound_hooked.load()) {
         ensure_late_module_hooks();
@@ -2624,6 +2661,7 @@ void __fastcall Detour_InterfUpdate(void* intereff, float dt) {
         g_intereff = intereff;
         LOG_INFO("Captured i_intereff=%p on Frame-1 update", intereff);
         ensure_tactics_vt_hooked(intereff);
+        place_sync::install(intereff, g_adv_interf);
         void* ct = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(intereff) + rva::INTERF_OFF_CTRLTIMER);
         ensure_ctrltimer_vt_hooked(ct);
         coop::LockstepManager::instance().on_battle_loaded();
@@ -2648,7 +2686,7 @@ void __fastcall Detour_InterfUpdate(void* intereff, float dt) {
     } else {
         arm_outer_lockstep_if_ready();
     }
-    if (ls.is_host() && ls.consume_pending_start_battle_trigger()) {
+    if (ls.is_host() && host_may_start_battle(ls.consume_pending_start_battle_trigger())) {
         LOG_INFO("Host executing synchronized End Placement + Start Battle trigger");
         ScopedTacPlcLock plc_lock;
         auto ser_phase = reinterpret_cast<SerializePhase_t>(g_adv_interf + rva::INTERF_SERIALIZE_PHASE);
@@ -3197,6 +3235,8 @@ bool get_diegetic_scene(DiegeticScene& out) {
     out = g_diegetic_scene;
     return true;
 }
+
+bool in_lockstep_tick() { return tl_in_lockstep_tick; }
 
 bool is_battle_phase_started() {
     return g_battle_phase_started.load();

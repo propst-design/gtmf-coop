@@ -24,6 +24,7 @@ cl /nologo /std:c++17 /O2 /MD /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /LD ^
    src\mod\lockstep.cpp ^
    src\mod\plugin_host.cpp ^
    src\mod\diag_capture.cpp ^
+   src\mod\place_sync.cpp ^
    src\mod\engine_hooks.cpp ^
    src\mod\overlay.cpp ^
    src\mod\dllmain.cpp ^

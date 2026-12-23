@@ -102,6 +102,12 @@ void LockstepManager::request_deploy_ready() {
     m_ipc.send(proto::MsgType::LocalControlReq, &ctrl, sizeof(ctrl));
 }
 
+void LockstepManager::reject_battle_start() {
+    proto::LocalControlPayload ctrl{};
+    ctrl.kind = 4;
+    m_ipc.send(proto::MsgType::LocalControlReq, &ctrl, sizeof(ctrl));
+}
+
 void LockstepManager::request_bridge_shutdown() {
     if (!m_ipc.is_connected()) return;
     LOG_INFO("Requesting graceful Co-op bridge shutdown from in-game menu");

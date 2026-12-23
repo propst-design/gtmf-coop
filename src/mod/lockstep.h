@@ -118,6 +118,7 @@ public:
     void request_pause_toggle();
     void request_speed_set(uint16_t speed_x100);
     void request_deploy_ready();
+    void reject_battle_start(); // host: deployments differ, return both players to deployment
     void request_bridge_shutdown();
 
     // Called from base_main i_ctrltimer::tick hook

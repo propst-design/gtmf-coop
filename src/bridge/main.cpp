@@ -971,6 +971,14 @@ public:
                     }
                     broadcast_deploy_flags_locked();
                     break;
+                } else if (c->kind == 4) { // host mod refused to start: the two deployments differ
+                    battle_started = false;
+                    host_deploy_ready = false;
+                    client_deploy_ready = false;
+                    printf("[DEPLOY] Battle start held: squads do not match on the two PCs\n");
+                    LOG_WARN("Battle start held by host mod: deployments differ");
+                    broadcast_deploy_flags_locked();
+                    break;
                 }
                 printf("[CTRL] Host applied control kind=%u paused=%d speed=%.2fx\n",
                        c->kind, desired_paused ? 1 : 0, desired_speed / 100.0f);

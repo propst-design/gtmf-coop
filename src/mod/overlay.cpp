@@ -1779,8 +1779,9 @@ void render_hud(IDXGISwapChain* sc) {
                 float bg = snap.local_deploy_ready ? 0.34f : 0.22f;
                 float bb = snap.local_deploy_ready ? 0.16f : 0.10f;
                 push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, br, bg, bb, 0.94f, sw, sh);
-                snprintf(line4, sizeof(line4), "DEPLOY (%s): HOST[%s] CLIENT[%s]  [F8 %s]",
-                         snap.is_host ? "ARRANGE TROOPS" : "HOST SETS DEPLOY",
+                const bool differ = diag_capture::unit_match().differ;
+                snprintf(line4, sizeof(line4), "%s: HOST[%s] CLIENT[%s]  [F8 %s]",
+                         differ ? "SQUADS DIFFER, F8 x2 FORCES" : "BOTH ARRANGE TROOPS",
                          host_rdy ? "READY" : "WAIT",
                          client_rdy ? "READY" : "WAIT",
                          snap.local_deploy_ready ? "UNREADY" : "READY UP");

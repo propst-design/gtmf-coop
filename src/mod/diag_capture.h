@@ -15,4 +15,7 @@ void mark_stage(void* objman, int stage);
 bool on_message(proto::MsgType type, const uint8_t* data, size_t len);
 uint16_t fp_mode(); // current thread's MXCSR without sticky exception flags
 std::string hud_text();
+// Newest turn both PCs were compared on (0 = none) and whether their units differed on it.
+struct UnitMatch { uint32_t turn; bool differ; };
+UnitMatch unit_match();
 }

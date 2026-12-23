@@ -15,9 +15,10 @@
 
 namespace gtmf::diag {
 
-constexpr const char* MOD_VERSION = "0.1.11";
+constexpr const char* MOD_VERSION = "0.2.0";
 
 enum Kind : uint8_t { K_RNG = 0, K_SQUAD = 1, K_VEHICLE = 2, K_SOLDIER = 3, K_COUNT = 4 };
+constexpr uint32_t MASK_UNITS = (1u << K_SQUAD) | (1u << K_VEHICLE) | (1u << K_SOLDIER); // where units stand
 constexpr uint32_t BIT_ORDERS = 1u << K_COUNT; // committed events themselves differ
 constexpr uint32_t BIT_FPMODE = 1u << (K_COUNT + 1); // floating-point mode while simulating differs
 inline const char* kind_name(int k) {
@@ -187,6 +188,7 @@ public:
     }
 
     uint32_t current_mask() const { return mask_; }
+    uint32_t last_compared() const { return last_compared_; } // newest turn both PCs were compared on; 0 = none yet
     // Short text for the HUD; empty until a battle-phase difference is found.
     const std::string& hud() const { return hud_; }
 
@@ -195,7 +197,7 @@ private:
     std::map<uint32_t, Rec> ring_;
     std::map<uint32_t, Digest> remote_;
     bool have_local_ = false, peer_seen_ = false, warned_silent_ = false, started_ = false, any_compared_ = false;
-    uint32_t last_local_ = 0, last_remote_ = 0, mask_ = 0, compared_ = 0;
+    uint32_t last_local_ = 0, last_remote_ = 0, mask_ = 0, compared_ = 0, last_compared_ = 0;
     int reports_ = 0, fp_lines_ = 0;
     std::string hud_;
 
@@ -203,7 +205,7 @@ private:
 
     void reset_session() {
         ring_.clear();
-        mask_ = 0; compared_ = 0; reports_ = 0; fp_lines_ = 0;
+        mask_ = 0; compared_ = 0; last_compared_ = 0; reports_ = 0; fp_lines_ = 0;
         started_ = any_compared_ = warned_silent_ = false;
         hud_.clear();
         emit("---- new battle session ----");
@@ -220,6 +222,7 @@ private:
         if (!l.capture_ok || !r.capture_ok) return;
         uint32_t m = digest_diff(l, r);
         ++compared_;
+        last_compared_ = l.turn;
         if (!any_compared_) {
             any_compared_ = true;
             emit(fmt("Turn %u: comparing with partner (you: %u squads, %u vehicles, %u soldiers, %u generators; differs: %s).",

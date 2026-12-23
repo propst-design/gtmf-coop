@@ -119,6 +119,7 @@ void* get_real_foreground_window();
 bool is_split_window_mode();
 bool get_diegetic_scene(DiegeticScene& out);
 bool is_battle_phase_started();
+bool in_lockstep_tick(); // calling thread is executing a committed turn
 bool has_pending_host_battle_launch();
 bool launch_pending_host_battle(bool force_bypass);
 

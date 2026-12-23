@@ -32,9 +32,10 @@ int main() {
       int n = 0; for (auto& s : a.out) n += s.find("first difference") != std::string::npos; CHECK(n == 1); }
     { Peer a, b; // deployment difference that placement sync repairs, then one it does not
       for (uint32_t t = 0; t < 20; ++t) step(a, b, t, t >= 10, 1, t < 10 && t > 3 ? 40.0f : 1.0f);
-      CHECK(a.has("DEPLOYMENT turn 4")); CHECK(a.has("large")); CHECK(a.has("match again")); CHECK(a.has("both PCs match exactly")); CHECK(a.t.hud().empty());
+      CHECK(a.t.last_compared() == 19); CHECK((a.t.current_mask() & MASK_UNITS) == 0); CHECK(a.has("DEPLOYMENT turn 4")); CHECK(a.has("large")); CHECK(a.has("match again")); CHECK(a.has("both PCs match exactly")); CHECK(a.t.hud().empty());
       for (uint32_t t = 0; t < 20; ++t) step(a, b, t, t >= 10, 1, t > 3 ? 40.0f : 1.0f); // new session restarts at 0
-      CHECK(a.has("new battle session")); CHECK(a.has("do NOT match")); CHECK(!a.t.hud().empty()); }
+      CHECK(a.has("new battle session")); CHECK(a.has("do NOT match")); CHECK(!a.t.hud().empty());
+      CHECK(a.t.last_compared() == 19); CHECK((a.t.current_mask() & MASK_UNITS) != 0); CHECK((b.t.current_mask() & MASK_UNITS) != 0); }
     { Peer a; for (uint32_t t = 0; t < 300; ++t) feed(a, t, false, world(1)); // old partner version
       CHECK(a.has("no diagnostic data")); a.t.on_remote_snapshot(1, world(1)); CHECK(a.has("too late")); }
     { Peer a, b; auto w = world(1); w.pop_back(); Digest da = feed(a, 0, false, world(1)), db = feed(b, 0, false, w);

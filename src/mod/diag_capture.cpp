@@ -335,4 +335,9 @@ std::string hud_text() {
     return g_tracker.hud();
 }
 
+UnitMatch unit_match() {
+    std::lock_guard<std::mutex> lk(g_mtx);
+    return {g_tracker.last_compared(), (g_tracker.current_mask() & MASK_UNITS) != 0};
+}
+
 } // namespace gtmf::diag_capture
