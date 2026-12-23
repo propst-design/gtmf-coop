@@ -55,6 +55,12 @@ enum class MsgType : uint16_t {
     PreBattleSync       = 50,  // peer <-> peer: PreBattlePeerInfo (version, user mods, 18 sim opts, agreed)
     PreBattleState      = 51,  // bridge -> mod: full side-by-side Host vs Client PreBattleStatePayload
     PreBattleAction     = 52,  // mod -> bridge (and peer <-> peer): PreBattleActionPayload
+
+    // Desync diagnostics (mod <-> mod, relayed verbatim by both bridges; payloads in common/diag.h).
+    // Out-of-band and ignored by older peers, so no PROTOCOL_VERSION bump is needed.
+    DiagEnv             = 60,  // diag::EnvInfo (CPU, game build, maths results, plugins)
+    DiagDigest          = 61,  // diag::Digest per executed turn
+    DiagSnapshot        = 62,  // diag::SnapshotHeader + Entry[] for a turn whose digests differ
 };
 
 #pragma pack(push, 1)

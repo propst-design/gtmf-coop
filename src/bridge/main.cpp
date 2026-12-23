@@ -1006,7 +1006,10 @@ public:
         case MsgType::PeerPresence:
         case MsgType::TacticalPing:
         case MsgType::PlatoonClaim:
-        case MsgType::PeerOrderFlash: {
+        case MsgType::PeerOrderFlash:
+        case MsgType::DiagEnv:
+        case MsgType::DiagDigest:
+        case MsgType::DiagSnapshot: {
             // Forward handoff & out-of-band diegetic marker packets directly to remote peer
             queue_peer(type, data, len);
             break;
@@ -1395,7 +1398,10 @@ public:
         case MsgType::PeerPresence:
         case MsgType::TacticalPing:
         case MsgType::PlatoonClaim:
-        case MsgType::PeerOrderFlash: {
+        case MsgType::PeerOrderFlash:
+        case MsgType::DiagEnv:
+        case MsgType::DiagDigest:
+        case MsgType::DiagSnapshot: {
             queue_pipe(type, data, len);
             break;
         }

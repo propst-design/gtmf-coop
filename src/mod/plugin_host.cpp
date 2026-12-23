@@ -3,7 +3,9 @@
 #include "lockstep.h"
 #include "../common/log.h"
 
+#include <algorithm>
 #include <mutex>
+#include <string>
 #include <vector>
 #include <cstring>
 #include <atomic>
@@ -126,6 +128,18 @@ bool dispatch_committed_event(void* intereff, const uint8_t* data, uint32_t len)
         }
     }
     return false;
+}
+
+std::string plugin_names() {
+    std::vector<std::string> names;
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        for (const auto& p : g_plugins) names.push_back(p.name ? p.name : "(unnamed)");
+    }
+    std::sort(names.begin(), names.end());
+    std::string s;
+    for (const auto& n : names) s += (s.empty() ? "" : ", ") + n;
+    return s.empty() ? "none" : s;
 }
 
 bool has_plugins() {

@@ -2,6 +2,7 @@
 #include "lockstep.h"
 #include "engine_hooks.h"
 #include "plugin_host.h"
+#include "diag_capture.h"
 #include "../common/azcf_opts.h"
 #include "../common/hook.h"
 #include "../common/log.h"
@@ -1254,6 +1255,8 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
             char ds[128];
             snprintf(ds, sizeof(ds), "DESYNC AT TURN %u  |  HOST:%08X  CLIENT:%08X",
                      snap.desync_turn, snap.desync_host_hash, snap.desync_client_hash);
+            const std::string why = diag_capture::hud_text();
+            if (!why.empty()) snprintf(ds, sizeof(ds), "DESYNC -- %s", why.c_str());
             push_text_centered(cx, bny, cw, 44.0f, 1.30f, ds, 1.0f, 0.92f, 0.92f, a, sw, sh);
         } else if (snap.mods_mismatch) {
             push_rect(cx, bny, cw, 44.0f, 0.42f, 0.24f, 0.05f, 0.94f * a, sw, sh);
@@ -1754,6 +1757,8 @@ void render_hud(IDXGISwapChain* sc) {
                 push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, 0.58f, 0.08f, 0.08f, 0.96f, sw, sh);
                 snprintf(line4, sizeof(line4), "DESYNC T%u  HOST:%08X  CLIENT:%08X",
                          snap.desync_turn, snap.desync_host_hash, snap.desync_client_hash);
+                const std::string why = diag_capture::hud_text();
+                if (!why.empty()) snprintf(line4, sizeof(line4), "DESYNC -- %s", why.c_str());
                 push_text(px + 14.0f, py + 77.0f, 1.35f, line4, 1.0f, 0.94f, 0.94f, 1.0f, sw, sh);
             } else if (snap.mods_mismatch) {
                 push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, 0.48f, 0.28f, 0.06f, 0.96f, sw, sh);

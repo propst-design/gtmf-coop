@@ -1,6 +1,7 @@
 #pragma once
 #include "../common/plugin_api.h"
 #include <cstdint>
+#include <string>
 
 namespace gtmf::plugin_host {
 
@@ -10,6 +11,7 @@ void notify_sim_tick(void* intereff, uint32_t phys_ms, bool coop_active);
 bool dispatch_committed_event(void* intereff, const uint8_t* data, uint32_t len);
 
 bool has_plugins();
+std::string plugin_names(); // sorted, comma-separated
 bool has_battle_tab_plugins();
 void render_world_overlays(const GtmfOverlayDrawV1* draw, bool is_tacgame);
 float render_battle_tab_slots(const GtmfOverlayDrawV1* draw, float x, float y, float w, float alpha,

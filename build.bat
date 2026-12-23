@@ -8,6 +8,12 @@ if errorlevel 1 (
 
 if not exist build mkdir build
 
+echo [0/2] Building and running desync diagnostics test...
+cl /nologo /std:c++17 /O2 /MD /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /Fo:build\ /Fe:build\diag_test.exe tests\diag_test.cpp
+if errorlevel 1 exit /b 1
+build\diag_test.exe
+if errorlevel 1 exit /b 1
+
 echo [1/2] Compiling dinput8.dll (GTMF Co-op Mod)...
 cl /nologo /std:c++17 /O2 /MD /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /LD ^
    /Fo:build\ /Fe:build\dinput8.dll ^
@@ -17,6 +23,7 @@ cl /nologo /std:c++17 /O2 /MD /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /LD ^
    src\mod\ipc_client.cpp ^
    src\mod\lockstep.cpp ^
    src\mod\plugin_host.cpp ^
+   src\mod\diag_capture.cpp ^
    src\mod\engine_hooks.cpp ^
    src\mod\overlay.cpp ^
    src\mod\dllmain.cpp ^

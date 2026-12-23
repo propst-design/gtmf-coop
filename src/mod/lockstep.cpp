@@ -1,4 +1,5 @@
 #include "lockstep.h"
+#include "diag_capture.h"
 #include "../common/log.h"
 #include <windows.h>
 #include <cstring>
@@ -294,6 +295,7 @@ DiegeticStateSnapshot LockstepManager::get_diegetic_snapshot() const {
 }
 
 void LockstepManager::on_ipc_message(proto::MsgType type, const uint8_t* data, size_t len) {
+    if (diag_capture::on_message(type, data, len)) return;
     switch (type) {
     case proto::MsgType::PeerStatus: {
         if (len < sizeof(proto::PeerStatusPayload)) break;

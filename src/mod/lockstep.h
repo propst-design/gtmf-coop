@@ -126,6 +126,8 @@ public:
     // Called after a tick completes with the DT1 PRNG hash returned by i_objman->vtable[0x220](false)
     void on_turn_executed(uint32_t turn_id, uint32_t dt1_hash, uint32_t sim_time_ms);
     void on_sp_diag_tick(uint32_t dt1_hash);
+    // Relays a desync-diagnostics message to the partner's mod
+    void send_diag(proto::MsgType type, const void* data, size_t len) { m_ipc.send(type, data, len); }
     void on_battle_seed_observed(uint32_t seed);
     void on_battle_loaded();
     bool consume_pending_start_battle_trigger();

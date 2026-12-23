@@ -1,5 +1,6 @@
 #include "engine_hooks.h"
 #include "lockstep.h"
+#include "diag_capture.h"
 #include "overlay.h"
 #include "plugin_host.h"
 #include "../common/azcf_opts.h"
@@ -2202,6 +2203,8 @@ void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
     }
 
     tl_in_lockstep_tick = true;
+    uint16_t fp_stage[4] = {diag_capture::fp_mode(), 0, 0, 0};
+    diag_capture::mark_stage(objman, 0);
 
     // Ensure Path thread 1-pass/turn barrier is engaged before any lockstep turn runs!
     engage_path_lockstep_barrier();
@@ -2256,10 +2259,15 @@ void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
         }
     }
 
+    fp_stage[1] = diag_capture::fp_mode();
+    diag_capture::mark_stage(objman, 1);
+
     // 3. Step the exact TickSlice already placed in TrackState by Detour_ReadTrackFrame!
     tl_got_dt1_hash = false;
     tl_coop_plugin_ms = (!g_pending_turn.paused && g_active_slice.phys_ms > 0) ? g_active_slice.phys_ms : 0u;
     orig(ct, g_active_slice.visual_dt, arg3);
+    fp_stage[2] = diag_capture::fp_mode();
+    diag_capture::mark_stage(objman, 2);
 
     // Fallback if SimTickMark(false) did not run on this slice (e.g. deployment phase)
     if (tl_coop_plugin_ms > 0 && g_intereff) {
@@ -2308,6 +2316,8 @@ void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
         }
     }
 
+    fp_stage[3] = diag_capture::fp_mode();
+
     // Clear tick_slices pointer immediately after stepping so nothing holds a dangling pointer
     auto get_ts = reinterpret_cast<GetTrackState_t>(g_base_main + rva::MAIN_GET_TRACK_STATE);
     uint8_t* ts = get_ts();
@@ -2324,6 +2334,8 @@ void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
     // End Placement (DT3d sub=1) syncs the complete tac_plc + restores all 93 DT1 RNG states on both peers.
     uint32_t report_hash = g_battle_phase_started.load() ? dt1_hash : 0u;
     ls.on_turn_executed(g_pending_turn.turn_id, report_hash, sim_ms);
+    diag_capture::on_turn(objman, g_intereff, g_pending_turn.turn_id, sim_ms, g_battle_phase_started.load(),
+                          g_pending_turn.events, fp_stage);
 
     static uint16_t s_prev_spd = 100;
     static bool s_prev_pau = false;

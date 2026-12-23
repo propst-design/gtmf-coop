@@ -10,7 +10,7 @@ Zero vanilla game files are permanently modified. Single-Player works completely
 
 ## Install (Ready-to-Play Release)
 
-1. Download **`gtmf-coop-v0.1.8.zip`** from the [Releases](../../releases) page.
+1. Download **`gtmf-coop-v0.1.9.zip`** from the [Releases](../../releases) page.
 2. Extract its contents directly into your **`Graviteam Tactics Mius-Front`** game folder (the folder containing `starter_x64.exe`).
 3. Click **Play** in Steam as normal!
 
@@ -55,6 +55,16 @@ No batch scripts required — launch straight from Steam!
 | **`Alt + T`** | Toggle soft **Platoon Claim** badge (`[H] HOST` / `[C] CLIENT`) on your currently selected platoon(s). |
 
 Both players share command of the same side vs. AI, have completely independent cameras and 2D tactical map (`M`) views, and automatically see diegetic markers for each other's camera reticle, selected units, recent orders, claimed platoons, and tactical pings (all individually toggleable in the `F6 -> MARKERS & HUD` tab).
+
+---
+
+## If the Game Desyncs
+
+Every co-op battle writes a short plain-text report on both PCs:
+
+`Graviteam Tactics Mius-Front\gtmf_coop\logs\desync_report_slot0.txt`
+
+It compares the two PCs (CPU, game build, plugins, maths results), then every turn compares squads, vehicles, soldiers and random numbers, including during deployment. It names the first thing that differed and the turn it happened. Either player's report is enough. **Copy it before the next battle, which overwrites it.** Both PCs need v0.1.9 or newer.
 
 ---
 
