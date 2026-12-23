@@ -45,6 +45,9 @@ namespace rva {
     // adv_physic.codelib
     constexpr uintptr_t PHYSIC_HUMAN_VOICE_TICK   = 0x0BC9D0; // stolen = 18 bytes (cosmetic soldier voice barks)
     constexpr size_t    PHYSIC_HUMAN_OFF_LCG      = 0x4BB0;   // soldier main simulation LCG state0
+    constexpr uintptr_t PHYSIC_HUMAN_SWAY_TICK    = 0x0B95B0; // stolen = 15 bytes; close-up pose sway, 50 m camera check (hum, dt)
+    constexpr uintptr_t PHYSIC_VEHICLE_WHEEL_FX   = 0x152360; // stolen = 15 bytes; per-wheel dust/dirt/track effects (vehicle, dt)
+    constexpr size_t    PHYSIC_VEHICLE_OFF_LCG    = 0xBD4;    // vehicle main simulation LCG state0
 
     // adv_game.codelib
     constexpr uintptr_t GAME_SQUAD_VOICE_TICK     = 0x06F820; // stolen = 15 bytes (cosmetic squad voice banter)

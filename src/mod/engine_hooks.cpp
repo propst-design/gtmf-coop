@@ -147,6 +147,8 @@ hook::InlineHook g_hk_audio_on_activate;
 hook::InlineHook g_hk_audio_tick;
 hook::InlineHook g_hk_human_voice_tick;
 hook::InlineHook g_hk_squad_voice_tick;
+hook::InlineHook g_hk_vehicle_wheel_fx;
+hook::InlineHook g_hk_human_sway_tick;
 
 // Per-soldier local cosmetic RNG for adv_physic!0x0BC9D0 (soldier voice barks) so audio
 // culling / focus / camera distance / WAV duration never mutates the simulation LCG (+0x4BB0)!
@@ -1934,6 +1936,47 @@ void __fastcall Detour_HumanVoiceTick(void* hum) {
     ReleaseSRWLockExclusive(&g_voice_lcg_lock);
 }
 
+using VehicleWheelFx_t = void(__fastcall*)(void* vehicle, float sim_dt);
+
+// Wheel dust/dirt emitters only run (and only draw random numbers) when the wheel is near and in view of the
+// LOCAL camera (adv_render+0x348A0), yet they draw from the vehicle's gameplay LCG. Moving one player's camera
+// would shift that vehicle's later gameplay rolls, so give the effects a separate cosmetic stream.
+void __fastcall Detour_VehicleWheelFx(void* vehicle, float sim_dt) {
+    auto orig = reinterpret_cast<VehicleWheelFx_t>(g_hk_vehicle_wheel_fx.trampoline);
+    if (!vehicle || !coop::LockstepManager::instance().is_lockstep_active()) {
+        orig(vehicle, sim_dt);
+        return;
+    }
+    static thread_local uint32_t tl_cosmetic_lcg = 0x6D2B79F5u;
+    auto* lcg_ptr = reinterpret_cast<uint32_t*>(
+        reinterpret_cast<uintptr_t>(vehicle) + rva::PHYSIC_VEHICLE_OFF_LCG);
+    const uint32_t saved_sim_lcg = *lcg_ptr;
+    *lcg_ptr = tl_cosmetic_lcg;
+    orig(vehicle, sim_dt);
+    tl_cosmetic_lcg = *lcg_ptr;
+    *lcg_ptr = saved_sim_lcg;
+}
+
+using HumanSwayTick_t = void(__fastcall*)(void* hum, float sim_dt);
+
+// Close-up soldier pose sway only runs within 50 m of the LOCAL camera, yet draws three numbers per cycle from
+// the soldier's gameplay LCG. Same fix as the wheel effects: a separate cosmetic stream.
+void __fastcall Detour_HumanSwayTick(void* hum, float sim_dt) {
+    auto orig = reinterpret_cast<HumanSwayTick_t>(g_hk_human_sway_tick.trampoline);
+    if (!hum || !coop::LockstepManager::instance().is_lockstep_active()) {
+        orig(hum, sim_dt);
+        return;
+    }
+    static thread_local uint32_t tl_cosmetic_lcg = 0x3C6EF35Fu;
+    auto* lcg_ptr = reinterpret_cast<uint32_t*>(
+        reinterpret_cast<uintptr_t>(hum) + rva::PHYSIC_HUMAN_OFF_LCG);
+    const uint32_t saved_sim_lcg = *lcg_ptr;
+    *lcg_ptr = tl_cosmetic_lcg;
+    orig(hum, sim_dt);
+    tl_cosmetic_lcg = *lcg_ptr;
+    *lcg_ptr = saved_sim_lcg;
+}
+
 using SquadVoiceTick_t = void(__fastcall*)(void* divs, void* squad, float sim_dt);
 
 void __fastcall Detour_SquadVoiceTick(void* divs, void* squad, float sim_dt) {
@@ -2863,6 +2906,14 @@ bool install_all_hooks(bool& out_is_tacgame) {
             g_hk_human_voice_tick,
             reinterpret_cast<void*>(g_adv_physic + rva::PHYSIC_HUMAN_VOICE_TICK),
             reinterpret_cast<void*>(&Detour_HumanVoiceTick), 18);
+        ok &= hook::install_inline(
+            g_hk_vehicle_wheel_fx,
+            reinterpret_cast<void*>(g_adv_physic + rva::PHYSIC_VEHICLE_WHEEL_FX),
+            reinterpret_cast<void*>(&Detour_VehicleWheelFx), 15);
+        ok &= hook::install_inline(
+            g_hk_human_sway_tick,
+            reinterpret_cast<void*>(g_adv_physic + rva::PHYSIC_HUMAN_SWAY_TICK),
+            reinterpret_cast<void*>(&Detour_HumanSwayTick), 15);
     }
     if (h_bgame && out_is_tacgame) {
         hook_iat_entry(h_bgame, "KERNEL32.dll", "QueryPerformanceCounter",
@@ -2998,6 +3049,8 @@ void remove_all_hooks() {
     hook::remove_inline(g_hk_squad_voice_tick);
     g_squad_voice_lcg_init = false;
     hook::remove_inline(g_hk_human_voice_tick);
+    hook::remove_inline(g_hk_vehicle_wheel_fx);
+    hook::remove_inline(g_hk_human_sway_tick);
     AcquireSRWLockExclusive(&g_voice_lcg_lock);
     g_voice_lcg_map.clear();
     ReleaseSRWLockExclusive(&g_voice_lcg_lock);
