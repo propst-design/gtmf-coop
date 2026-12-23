@@ -10,7 +10,7 @@ Zero vanilla game files are permanently modified. Single-Player works completely
 
 ## Install (Ready-to-Play Release)
 
-1. Download **`gtmf-coop-v0.4.2.zip`** from the [Releases](../../releases) page.
+1. Download **`gtmf-coop-v0.4.3.zip`** from the [Releases](../../releases) page.
 2. Extract its contents directly into your **`Graviteam Tactics Mius-Front`** game folder (the folder containing `starter_x64.exe`).
 3. Click **Play** in Steam as normal!
 

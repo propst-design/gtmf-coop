@@ -293,46 +293,6 @@ double         g_sp_last_sim_time = -1.0;
 uint32_t       g_sp_pending_phys_ms = 0;
 thread_local uint32_t tl_coop_plugin_ms = 0;
 bool           g_diag_logged_cam = false;
-int            g_cam_underground_frames = 0;
-uint64_t       g_last_cam_rescue_ms = 0;
-
-struct CamDiagInfo {
-    float    look[3];
-    float    eye[3];
-    void*    attached_obj;
-    uint8_t  mode433;
-    uint32_t interp50c;
-};
-
-static bool seh_inspect_and_rescue_camera(void* intereff, float ground_y, bool do_rescue, CamDiagInfo* out_info) {
-    __try {
-        void* cam = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(intereff) + rva::INTERF_OFF_CAMERA);
-        if (!cam) return false;
-        auto* base = reinterpret_cast<uint8_t*>(cam);
-        if (out_info) {
-            memcpy(out_info->look, base + 0x200, 12);
-            memcpy(out_info->eye,  base + 0x2E0, 12);
-            out_info->attached_obj = *reinterpret_cast<void**>(base + 0x408);
-            out_info->mode433      = *(base + 0x433);
-            out_info->interp50c    = *reinterpret_cast<uint32_t*>(base + 0x50C);
-        }
-        if (do_rescue && std::isfinite(ground_y)) {
-            // Detach any stale unit-follow target & lift camera cleanly above terrain!
-            *reinterpret_cast<void**>(base + 0x408) = nullptr;
-            *(base + 0x433) = 0;
-            *reinterpret_cast<uint32_t*>(base + 0x50C) = 0;
-            *reinterpret_cast<float*>(base + 0x43C) = ground_y;
-            float* look_y = reinterpret_cast<float*>(base + 0x204);
-            float* eye_y  = reinterpret_cast<float*>(base + 0x2E4);
-            if (!std::isfinite(*look_y) || *look_y < ground_y + 2.0f) *look_y = ground_y + 2.0f;
-            if (!std::isfinite(*eye_y)  || *eye_y  < ground_y + 12.0f) *eye_y  = ground_y + 12.0f;
-        }
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 static bool ends_with_user_opts(const char* path) {
     if (!path) return false;
     const char* suffix = "user_opts.cfgpack";
@@ -832,40 +792,6 @@ static void update_diegetic_coop_scene(void* intereff, HWND hwnd) {
     float vp[16] = {}, eye[3] = {};
     bool map_open = false;
     if (!seh_read_camera_and_map(intereff, vp, eye, &map_open)) return;
-
-    // Self-healing camera underground guard: detect & log if 3D camera eye ever drops below terrain
-    // (e.g. after End-Placement unit reload), and gently lift back above ground if trapped >= 3 frames!
-    if (!map_open && std::isfinite(eye[0]) && std::isfinite(eye[2])) {
-        float gy = 0.0f;
-        if (seh_get_ground_height(intereff, eye[0], eye[2], &gy) && std::isfinite(gy)) {
-            if (!std::isfinite(eye[1]) || eye[1] < gy - 0.75f) {
-                g_cam_underground_frames++;
-                uint64_t now_cam = GetTickCount64();
-                if (g_cam_underground_frames >= 3 && (now_cam - g_last_cam_rescue_ms) >= 2000) {
-                    g_last_cam_rescue_ms = now_cam;
-                    CamDiagInfo info{};
-                    bool ok = seh_inspect_and_rescue_camera(intereff, gy, true, &info);
-                    LOG_WARN("Camera UNDERGROUND detected & rescued (ok=%d): eye=(%.1f,%.1f,%.1f) ground_y=%.1f look=(%.1f,%.1f,%.1f) att=%p mode=%u interp=%u",
-                             ok ? 1 : 0, eye[0], eye[1], eye[2], gy,
-                             info.look[0], info.look[1], info.look[2],
-                             info.attached_obj, static_cast<unsigned>(info.mode433), info.interp50c);
-                    g_cam_underground_frames = 0;
-                }
-            } else {
-                g_cam_underground_frames = 0;
-            }
-        }
-    } else {
-        g_cam_underground_frames = 0;
-        static uint64_t s_last_bad_cam_ms = 0;
-        if (!map_open && GetTickCount64() - s_last_bad_cam_ms >= 10000) { // non-finite eye: name it if a black view is ever the camera
-            s_last_bad_cam_ms = GetTickCount64();
-            CamDiagInfo info{};
-            seh_inspect_and_rescue_camera(intereff, 0.0f, false, &info);
-            LOG_WARN("Camera INVALID: eye=(%f,%f,%f) look=(%f,%f,%f) att=%p mode=%u", eye[0], eye[1], eye[2],
-                     info.look[0], info.look[1], info.look[2], info.attached_obj, static_cast<unsigned>(info.mode433));
-        }
-    }
 
     float inv_vp[16] = {};
     bool has_inv = invert_mat4(vp, inv_vp);
@@ -2578,6 +2504,50 @@ void __fastcall Detour_InterfUiTimerTick(void* intereff, float dt, uint8_t force
     orig(intereff, dt, force);
 }
 
+// One NaN in i_gamecam feeds back into itself, so the view stays black for good. Remember the last valid view and return to it.
+// These are i_gamecam offsets: never write them to i_camera (intereff+0x1F8), which itself turns the view into NaN (fixed in v0.4.3).
+struct CamSpan { uint16_t off, size; };
+constexpr CamSpan k_cam_spans[] = {{0x190, 0xC0}, {0x2A0, 0x70}, {0x32C, 0x30}, {0x3D8, 8}, {0x400, 4}, {0x410, 4}, {0x41C, 4}, {0x43C, 0x14}};
+constexpr CamSpan k_view_span = {0xF0, 0x164}; // i_camera ([i_gamecam+0x380]): its matrices, which i_gamecam reads back every frame
+constexpr uint16_t k_cam_checks[] = {0x1F0, 0x1F4, 0x200, 0x204, 0x208, 0x230, 0x238, 0x240, 0x244, 0x248, 0x2E0, 0x2E4, 0x2E8, 0x32C, 0x338, 0x3DC};
+
+static_assert([] { size_t n = 0; for (const auto& sp : k_cam_spans) n += sp.size; return n; }() <= 0x1C0);
+
+static void keep_camera_valid(void* cam) {
+    static uint8_t  s_good[0x1C0];
+    static uint8_t  s_good_view[k_view_span.size];
+    static void*    s_good_cam = nullptr;
+    static uint64_t s_last_log_ms = 0;
+    __try {
+        auto* c = static_cast<uint8_t*>(cam);
+        auto at = [&](size_t off) { return reinterpret_cast<float*>(c + off); };
+        bool ok = true;
+        for (uint16_t off : k_cam_checks) ok = ok && std::isfinite(*at(off));
+        uint8_t* g = s_good;
+        auto* view = *reinterpret_cast<uint8_t**>(c + 0x380);
+        if (ok) {
+            for (const auto& sp : k_cam_spans) { memcpy(g, c + sp.off, sp.size); g += sp.size; }
+            memcpy(s_good_view, view + k_view_span.off, k_view_span.size);
+            s_good_cam = cam;
+            return;
+        }
+        if (GetTickCount64() - s_last_log_ms >= 10000) {
+            s_last_log_ms = GetTickCount64();
+            LOG_WARN("Camera INVALID, returning to the last good view: eye=(%f,%f,%f) look=(%f,%f,%f) att=%p", *at(0x2E0), *at(0x2E4), *at(0x2E8),
+                     *at(0x200), *at(0x204), *at(0x208), *reinterpret_cast<void**>(c + 0x408));
+        }
+        if (s_good_cam != cam) return;
+        if (*reinterpret_cast<void**>(c + 0x408)) // stop following through the engine's own setter
+            reinterpret_cast<void(__fastcall*)(void*, void*)>((*reinterpret_cast<void***>(cam))[0x58 / 8])(cam, nullptr);
+        for (const auto& sp : k_cam_spans) { memcpy(c + sp.off, g, sp.size); g += sp.size; }
+        memcpy(view + k_view_span.off, s_good_view, k_view_span.size);
+        memset(c + 0x230, 0, 0x20); // no leftover speed
+        *at(0x41C) = 0.0f;
+        c[0x4A8] = 0;               // the engine's own "restart smoothing" value
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 void __fastcall Detour_CameraTick(void* cam, float dt) {
     if (g_outer_lockstep_armed.load()) {
         dt = g_real_render_dt.load();
@@ -2585,6 +2555,7 @@ void __fastcall Detour_CameraTick(void* cam, float dt) {
     smooth_units::before_camera_tick(cam);
     auto orig = reinterpret_cast<FloatTick_t>(g_hk_camera_tick.trampoline);
     orig(cam, dt);
+    if (coop::LockstepManager::instance().is_lockstep_active()) keep_camera_valid(cam);
 }
 
 void __fastcall Detour_MapeffTick(void* mapeff, float dt) {
