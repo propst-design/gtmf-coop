@@ -33,6 +33,7 @@ namespace rva {
 
     // basic_game.codelib & basic_input.codelib (smooth native FPS camera, UI/tooltips & input decoupled from lockstep dt)
     constexpr uintptr_t BASIC_GAME_HIDER_TICK        = 0x01E000; // stolen = 16 bytes (i_hider::tick(hider, float dt) - UI panels/menus/tooltips)
+    constexpr uintptr_t BASIC_RENDER_FADER_TICK   = 0x39E90; // i_fader "tick"(this, ev): ev+0x10 = frame dt, +0x170 = time left
     constexpr uintptr_t BASIC_GAME_CAMERA_TICK       = 0x032740; // stolen = 14 bytes (i_camera::tick(cam, float dt))
     constexpr uintptr_t BASIC_GAME_CURSOR_TICK_IMPL  = 0x10E8D0; // i_cursor::tick(cursor, float dt) - tooltip hover accumulator [+0x1D0]
     constexpr uintptr_t BASIC_GAME_CURSOR_TICK_THUNK = 0x111700; // 10-byte thunk + 6B int3 pad -> 14B direct jump

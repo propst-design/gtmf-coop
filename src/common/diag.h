@@ -15,7 +15,7 @@
 
 namespace gtmf::diag {
 
-constexpr const char* MOD_VERSION = "0.1.10";
+constexpr const char* MOD_VERSION = "0.1.11";
 
 enum Kind : uint8_t { K_RNG = 0, K_SQUAD = 1, K_VEHICLE = 2, K_SOLDIER = 3, K_COUNT = 4 };
 constexpr uint32_t BIT_ORDERS = 1u << K_COUNT; // committed events themselves differ

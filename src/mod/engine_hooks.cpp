@@ -139,6 +139,7 @@ hook::InlineHook g_hk_interf_ui_timer;
 hook::InlineHook g_hk_pileff_tick;
 hook::InlineHook g_hk_animch_update;
 hook::InlineHook g_hk_hider_tick;
+hook::InlineHook g_hk_fader_tick;
 hook::InlineHook g_hk_cursor_thunk;
 hook::InlineHook g_hk_camera_tick;
 hook::InlineHook g_hk_mapeff_tick;
@@ -803,6 +804,14 @@ static void update_diegetic_coop_scene(void* intereff, HWND hwnd) {
         }
     } else {
         g_cam_underground_frames = 0;
+        static uint64_t s_last_bad_cam_ms = 0;
+        if (!map_open && GetTickCount64() - s_last_bad_cam_ms >= 10000) { // non-finite eye: name it if a black view is ever the camera
+            s_last_bad_cam_ms = GetTickCount64();
+            CamDiagInfo info{};
+            seh_inspect_and_rescue_camera(intereff, 0.0f, false, &info);
+            LOG_WARN("Camera INVALID: eye=(%f,%f,%f) look=(%f,%f,%f) att=%p mode=%u", eye[0], eye[1], eye[2],
+                     info.look[0], info.look[1], info.look[2], info.attached_obj, static_cast<unsigned>(info.mode433));
+        }
     }
 
     float inv_vp[16] = {};
@@ -2462,6 +2471,20 @@ void __fastcall Detour_HiderTick(void* hider, float dt) {
     orig(hider, dt);
 }
 
+// Full-screen fade (binocular exit / magnification switch paints opaque black, then counts down).
+// Its countdown runs on the outer frame_dt, which co-op zeroes while paused or waiting for the peer,
+// so the screen stayed black until the simulation moved again. Drive it with real render time.
+void __fastcall Detour_FaderTick(void* fader, const void* tick_ev) {
+    auto orig = reinterpret_cast<void(__fastcall*)(void*, const void*)>(g_hk_fader_tick.trampoline);
+    if (!g_outer_lockstep_armed.load()) {
+        orig(fader, tick_ev);
+        return;
+    }
+    float ev[8] = {};
+    ev[0x10 / sizeof(float)] = g_real_render_dt.load(); // the handler reads nothing else from the event
+    orig(fader, ev);
+}
+
 void __fastcall Detour_CursorTickThunk(void* cursor, const uint8_t* tick_ev) {
     float dt = 0.0f;
     if (g_outer_lockstep_armed.load()) {
@@ -2935,6 +2958,18 @@ bool install_all_hooks(bool& out_is_tacgame) {
             g_hk_hider_tick,
             reinterpret_cast<void*>(g_basic_game + rva::BASIC_GAME_HIDER_TICK),
             reinterpret_cast<void*>(&Detour_HiderTick), 16);
+        if (HMODULE h_brend = GetModuleHandleA("basic_render.codelib")) {
+            // movss xmm1,[rcx+170h] / xorps xmm0,xmm0 / comiss xmm1,xmm0
+            static const uint8_t kFader[14] = {0xF3,0x0F,0x10,0x89,0x70,0x01,0x00,0x00, 0x0F,0x57,0xC0, 0x0F,0x2F,0xC8};
+            auto* fader_tick = reinterpret_cast<uint8_t*>(h_brend) + rva::BASIC_RENDER_FADER_TICK;
+            if (memcmp(fader_tick, kFader, sizeof(kFader)) == 0) {
+                ok &= hook::install_inline(g_hk_fader_tick, fader_tick, reinterpret_cast<void*>(&Detour_FaderTick), 14);
+            } else {
+                LOG_WARN("i_fader tick prologue mismatch at basic_render+0x39E90; fade fix disabled");
+            }
+        } else {
+            LOG_WARN("basic_render.codelib not loaded; fade fix disabled");
+        }
         // Patch 10-byte i_cursor tick thunk + 6B int3 pad (16B total) to drive tooltip hover timer at native FPS
         {
             auto* thunk = reinterpret_cast<uint8_t*>(g_basic_game + rva::BASIC_GAME_CURSOR_TICK_THUNK);
