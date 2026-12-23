@@ -10,7 +10,7 @@ Zero vanilla game files are permanently modified. Single-Player works completely
 
 ## Install (Ready-to-Play Release)
 
-1. Download **`gtmf-coop-v0.3.0.zip`** from the [Releases](../../releases) page.
+1. Download **`gtmf-coop-v0.4.0.zip`** from the [Releases](../../releases) page.
 2. Extract its contents directly into your **`Graviteam Tactics Mius-Front`** game folder (the folder containing `starter_x64.exe`).
 3. Click **Play** in Steam as normal!
 
@@ -54,7 +54,7 @@ No batch scripts required — launch straight from Steam!
 | **`Alt + Middle Click` / `Alt + E`** | Drop a **DEFEND / SUPPORT** tactical ping (emerald) visible on both screens. |
 | **`Alt + T`** | Toggle soft **Platoon Claim** badge (`[H] HOST` / `[C] CLIENT`) on your currently selected platoon(s). |
 
-**Units move smoothly between simulation turns:** co-op simulates 20 times a second, and each PC draws vehicles, soldiers and a camera that follows them gliding between those turns. This only changes what is drawn, so it cannot affect sync and the two players may set it differently. Units are shown up to one turn (about 50 ms) late. To turn it off, set `smooth_units=0` under `[ui]` in `gtmf_coop.ini`.
+**Units move smoothly between simulation turns:** co-op simulates 20 times a second, and each PC draws vehicles, soldiers, running tank tracks, shells, tracers with their smoke trails, and a camera that follows a unit gliding between those turns. This only changes what is drawn, so it cannot affect sync and the two players may set it differently. They are shown up to one turn (about 50 ms) late. To turn it off, set `smooth_units=0` under `[ui]` in `gtmf_coop.ini`.
 
 **Deployment is shared:** either player can place, turn and arrange squads (including the formation, ambush, turn and mount/dismount controls), and both see every move. Before the battle starts, the mod checks that every unit stands in the same place on both PCs. If not, the start is held and the HUD says `SQUADS DIFFER`; move the squads concerned, or have both players ready up again to start anyway.
 

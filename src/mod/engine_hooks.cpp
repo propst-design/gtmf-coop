@@ -84,6 +84,33 @@ CodePatch g_physic_ptrhash_patches[] = {
         { 0x69,0x43,0x70,0xB1,0x79,0x37,0x9E, 0x35,0xDE,0x22,0x1D,0xB5, 0x8B,0xC8 },
         {}, false, "adv_physic+0x0E7F39 (unit hash #4)"
     },
+    // Gameplay decisions the engine takes from the distance to the LOCAL camera, which differs between the two PCs.
+    { // climbing into a vehicle: over 1000 m away the soldier skips the animation -> always animate
+        0x0D17D2, 9, { 0x0F,0x2F,0x05,0x8F,0x6A,0x0F,0x00, 0x76,0x13 }, { 0x0F,0x2F,0x05,0x8F,0x6A,0x0F,0x00, 0xEB,0x13 },
+        {}, false, "adv_physic+0x0D17D2 (boarding ignores the camera)"
+    },
+    { // climbing out: over 1000 m away the soldier is put on the ground at once -> always animate
+        0x0D2D10, 9, { 0x0F,0x2F,0x05,0x51,0x55,0x0F,0x00, 0x76,0x13 }, { 0x0F,0x2F,0x05,0x51,0x55,0x0F,0x00, 0xEB,0x13 },
+        {}, false, "adv_physic+0x0D2D10 (dismounting ignores the camera)"
+    },
+    // Aircraft beyond the map edge go home or leave only when the camera is over 3000 m away -> always treat it as far.
+    {
+        0x15F6A3, 9, { 0x0F,0x2F,0x05,0xFE,0x8B,0x06,0x00, 0x77,0x1D }, { 0x0F,0x2F,0x05,0xFE,0x8B,0x06,0x00, 0xEB,0x1D },
+        {}, false, "adv_physic+0x15F6A3 (aircraft at base ignores the camera)"
+    },
+    {
+        0x15FA6E, 9, { 0x0F,0x2F,0x05,0x33,0x88,0x06,0x00, 0x76,0x08 }, { 0x0F,0x2F,0x05,0x33,0x88,0x06,0x00, 0x90,0x90 },
+        {}, false, "adv_physic+0x15FA6E (aircraft presence ignores the camera)"
+    },
+    {
+        0x161125, 9, { 0x0F,0x2F,0x05,0x7C,0x71,0x06,0x00, 0x77,0x18 }, { 0x0F,0x2F,0x05,0x7C,0x71,0x06,0x00, 0xEB,0x18 },
+        {}, false, "adv_physic+0x161125 (aircraft going home ignores the camera)"
+    },
+    {
+        0x1612BE, 13, { 0x0F,0x2F,0x05,0xE3,0x6F,0x06,0x00, 0x0F,0x87,0xCA,0x01,0x00,0x00 },
+        { 0x0F,0x2F,0x05,0xE3,0x6F,0x06,0x00, 0x90,0xE9,0xCA,0x01,0x00,0x00 },
+        {}, false, "adv_physic+0x1612BE (aircraft leaving ignores the camera)"
+    },
 };
 
 uintptr_t g_adv_physic = 0;
@@ -106,7 +133,7 @@ void apply_physic_ptrhash_patches(uintptr_t base) {
             VirtualProtect(dst, p.len, old_prot, &dummy);
             FlushInstructionCache(GetCurrentProcess(), dst, p.len);
             p.applied = true;
-            LOG_INFO("Applied deterministic object-ID patch: %s", p.label);
+            LOG_INFO("Applied co-op determinism patch: %s", p.label);
         }
     }
 }
@@ -240,6 +267,7 @@ thread_local uint32_t tl_last_dt1_hash     = 0;
 thread_local bool     tl_got_dt1_hash      = false;
 thread_local bool     tl_has_pending_turn  = false;
 thread_local bool     tl_frame_had_turn    = false;
+void begin_track_frame(bool had_turn);
 coop::CommittedTurn   g_pending_turn;
 TickSlice             g_active_slice{};
 std::atomic<bool>     g_outer_lockstep_armed{false};
@@ -2109,6 +2137,7 @@ uint8_t __fastcall Detour_ReadTrackFrame(uint8_t* ts, void* timer) {
         tl_has_pending_turn = true;
         tl_frame_had_turn   = true;
         smooth_units::on_frame(true, true);
+        begin_track_frame(true);
         g_active_slice.phys_ms   = g_pending_turn.paused ? 0 : g_pending_turn.phys_ms;
         g_active_slice.visual_dt = g_pending_turn.paused ? 0.0f : g_pending_turn.visual_dt;
         g_active_slice.flags     = g_pending_turn.paused ? (g_pending_turn.tick_flags | 4u) : (g_pending_turn.tick_flags & ~4u);
@@ -2132,6 +2161,7 @@ uint8_t __fastcall Detour_ReadTrackFrame(uint8_t* ts, void* timer) {
     tl_has_pending_turn = false;
     tl_frame_had_turn   = false;
     smooth_units::on_frame(ls.is_lockstep_active(), false);
+    begin_track_frame(false);
     *reinterpret_cast<float*>(ts + 0x0C)    = 0.0f;
     *reinterpret_cast<uint32_t*>(ts + 0x10) = 0;
     *reinterpret_cast<uint32_t*>(ts + 0x60) = 0;
@@ -2585,19 +2615,33 @@ void __fastcall Detour_AudioTick(void* audioman, float dt) {
     }
 }
 
+// The engine draws the track links first and i_pileff::tick then empties the list, while adv_physic only submits links
+// during a turn. In lockstep the list is therefore emptied at the start of a frame instead (begin_track_frame):
+// emptying it right after the turn's own draw left every following frame without tracks.
+std::atomic<void*> g_pileff_live{nullptr}; // set by the tick, so only valid for the very next frame
+
 void __fastcall Detour_PileffTick(void* pileff, void* tick_ev) {
-    // i_pileff::tick clears all caterpillar track link render buffers every outer render frame,
-    // while adv_physic only re-submits track link matrices inside ctrl_tick.
-    // On render-only wait frames (tl_frame_had_turn == false), skip clearing so tracks remain
-    // solidly rendered at full 60-144 FPS instead of flickering/phasing at 20 Hz!
-    // With unit smoothing on, clear them every frame and draw the last turn's links along the gliding hull instead.
-    const bool wait_frame = g_outer_lockstep_armed.load() && !tl_frame_had_turn;
-    if (wait_frame && !smooth_units::active()) {
+    if (!g_outer_lockstep_armed.load()) {
+        reinterpret_cast<PileffTick_t>(g_hk_pileff_tick.trampoline)(pileff, tick_ev);
         return;
     }
-    auto orig = reinterpret_cast<PileffTick_t>(g_hk_pileff_tick.trampoline);
-    orig(pileff, tick_ev);
-    if (wait_frame) smooth_units::resubmit_tracks(pileff);
+    g_pileff_live.store(pileff);
+    if (!tl_frame_had_turn) smooth_units::redraw_tracers();
+}
+
+bool seh_clear_tracks(void* pileff) {
+    __try {
+        reinterpret_cast<PileffTick_t>(g_hk_pileff_tick.trampoline)(pileff, nullptr); // does not read the event
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// After smooth_units::on_frame, before the frame is simulated or drawn.
+void begin_track_frame(bool had_turn) {
+    void* pileff = g_pileff_live.exchange(nullptr);
+    if (!pileff || !g_hk_pileff_tick.trampoline) return;
+    if (!had_turn && !smooth_units::active()) return; // keep drawing the last turn's links
+    if (seh_clear_tracks(pileff) && !had_turn) smooth_units::resubmit_tracks(pileff);
 }
 
 void __fastcall Detour_AnimchUpdate(void* animch, float dt) {

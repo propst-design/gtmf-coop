@@ -18,6 +18,7 @@ namespace {
 constexpr uint32_t GOBJ_VTABLE = 0xEADB8, GOBJ_VT_NODE = 0x100, GOBJ_VT_BONES = 0x108;
 constexpr uint32_t GOBJ_NODE_FN = 0x191C0, GOBJ_BONES_FN = 0x192A0;
 constexpr uint32_t PILEFF_VTABLE = 0x1F7308, PILEFF_VT_SUBMIT = 0x38, PILEFF_SUBMIT_FN = 0xFDF90;
+constexpr uint32_t TRACER_VTABLE = 0x1F7678, TRACER_VT_REMOVE = 0x20, TRACER_REMOVE_FN = 0x101FA0, TRACER_DRAW_FN = 0x100CD0;
 constexpr uint32_t CAM_FOLLOW_FN = 0xEB010;                       // basic_game: a followed unit hands the camera its matrix
 constexpr size_t CAM_TARGET = 0x260, CAM_EYE = 0x2E0, CAM_ATTACHED = 0x408, CAM_POS_ONLY = 0x430;
 constexpr uint32_t SCENE_LO = 0x42000, SCENE_HI = 0x47400;        // i_scenecplx code in adv_render
@@ -36,19 +37,37 @@ struct Hist {
 };
 
 struct Track { std::vector<Mat> links; Mat hull; uint32_t turn = 0; uint32_t phase = 0; };
-struct TrackHull { Mat prev, cur; uint32_t turn = 0; bool moving = false; };
+struct TrackHull {
+    Mat prev, cur;
+    uint32_t turn = 0;
+    bool moving = false;
+    float offset = 0.0f, odometer = 0.0f; // of the engine's track at the last turn
+    float roll = 0.0f;                    // links the belt advanced during the last turn, signed
+};
 
 using Node_t   = void(__fastcall*)(uint8_t*, uint32_t, Mat*, uint32_t);
 using Bones_t  = void(__fastcall*)(uint8_t*, uint32_t, const uint32_t*, uint8_t*, uint32_t, uint32_t);
 using Follow_t = uint8_t(__fastcall*)(uint8_t*, void*, float, const Mat*, const void*);
+using TracerDraw_t   = void(__fastcall*)(uint8_t*, float);
+using TracerRemove_t = void(__fastcall*)(uint8_t*, uint32_t);
 using Submit_t = void(__fastcall*)(void*, uint32_t, const Mat*, uint32_t, uint32_t, const __m128*);
 
 Node_t   o_node = nullptr;
 Bones_t  o_bones = nullptr;
 Submit_t o_submit = nullptr;
-hook::InlineHook g_hk_follow;
+TracerRemove_t o_tracer_remove = nullptr;
+hook::InlineHook g_hk_follow, g_hk_tracers;
 
 struct { Mat prev, cur; uint32_t turn = 0; void* target = nullptr; } g_follow; // main thread only
+
+// One shell or tracer. The engine stores the start and end of its last simulated step.
+struct Tracer { __m128 raw0, raw1, head, tail; uint32_t turn = 0; bool drawn = false; };
+struct TracerEntry { __m128 p0, p1; uint32_t color; float scale; uint32_t pad[2]; int32_t trail; uint32_t type; uint32_t pad2[2]; };
+static_assert(sizeof(TracerEntry) == 0x40, "tracer entry layout");
+std::unordered_map<uint32_t, Tracer> g_tracers;      // main thread only, by the engine's tracer id
+std::vector<std::pair<TracerEntry*, std::pair<__m128, __m128>>> g_tracer_restore;
+uint8_t* g_tracer_eff = nullptr;
+uint32_t g_tracer_turn = 0; // last turn the engine drew them itself
 
 uintptr_t g_scene_lo = 0, g_scene_hi = 0;
 bool g_installed = false, g_enabled = false, g_stats = false;
@@ -213,42 +232,83 @@ void __fastcall Detour_Node(uint8_t* gobj, uint32_t id, Mat* out, uint32_t lod) 
     smooth_one(gobj, id, out, lod);
 }
 
-// Track links are rigidly carried along with the gliding hull. Their own run around the wheels keeps the turn rate:
-// at speed several links pass per turn, so there is no reliable link to blend towards.
-void submit_smoothed(void* pileff, uint32_t id, const Track& tr) {
-    static std::vector<Mat> tmp;
-    const TrackHull& h = g_hulls[id];
-    if (!h.moving || h.turn != tr.turn) {
-        o_submit(pileff, id, tr.links.data(), static_cast<uint32_t>(tr.links.size()), tr.phase, &tr.hull.r[3]);
-        return;
+// The engine's track (adv_physic, stride 0x410), which starts with the hull matrix it submits.
+constexpr uintptr_t TRACK_OFFSET = 0x16C, TRACK_ODOMETER = 0x198, TRACK_PITCH = 0x1A0, TRACK_STATIC = 0x1CD, TRACK_SPEED = 0x3E0;
+constexpr float MAX_ROLL = 40.0f; // links per turn
+
+// How many links the belt advanced this turn. Its offset wraps every two links, so at speed the offset alone looks like a
+// smaller or even a backward step; the engine's odometer (always counting up) and its signed speed give the real one.
+float belt_roll(const uint8_t* track, TrackHull& h, bool known) {
+    auto rd = [&](uintptr_t o) { return *reinterpret_cast<const float*>(track + o); };
+    const float offset = rd(TRACK_OFFSET), odometer = rd(TRACK_ODOMETER), pitch = rd(TRACK_PITCH), speed = rd(TRACK_SPEED);
+    const float before = h.offset, way = odometer - h.odometer;
+    h.offset = offset;
+    h.odometer = odometer;
+    if (!known || track[TRACK_STATIC] || !(pitch > 0.01f) || !(way > 0.0f) || !(way < MAX_ROLL * pitch)) return 0.0f;
+    const float moved = speed < 0.0f ? -way : way;
+    // Take the exact step from the offsets and only the number of wraps from the odometer.
+    const float wrap = 2.0f * pitch, step = offset - before;
+    const float exact = step + wrap * std::round((moved - step) / wrap);
+    return std::fabs(exact - moved) < 0.25f * pitch ? exact / pitch : 0.0f; // changed direction within the turn: leave it
+}
+
+// Every link moves back along the closed path of links, so the belt runs up to its position at the end of the turn.
+void roll_links(const std::vector<Mat>& links, float back, std::vector<Mat>& out) {
+    const int n = static_cast<int>(links.size());
+    const float whole = std::floor(back);
+    const float t = back - whole;
+    int k = static_cast<int>(whole) % n;
+    if (k < 0) k += n;
+    out.resize(links.size());
+    for (int i = 0; i < n; ++i) {
+        const Mat& near_link = links[(i - k + n) % n];
+        const Mat& far_link = links[(i - k - 1 + 2 * n) % n];
+        out[i] = t > 0.001f ? blend(far_link, near_link, 1.0f - t) : near_link;
     }
-    const Mat b = blend(h.prev, h.cur, g_alpha.load(std::memory_order_relaxed));
+}
+
+bool closed_path(const std::vector<Mat>& l) {
+    if (l.size() < 8) return false;
+    auto d2 = [](const Mat& a, const Mat& b) { const __m128 d = _mm_sub_ps(a.r[3], b.r[3]); return dot3(d, d); };
+    return d2(l.back(), l.front()) < 4.0f * d2(l[0], l[1]);
+}
+
+// Track links are carried along with the gliding hull and roll around the wheels with it.
+void submit_smoothed(void* pileff, uint32_t id, const Track& tr) {
+    static std::vector<Mat> rolled, tmp;
+    const TrackHull& h = g_hulls[id];
+    const float alpha = g_alpha.load(std::memory_order_relaxed);
+    const std::vector<Mat>* links = &tr.links;
+    if (h.turn == tr.turn && h.roll != 0.0f && alpha < 1.0f) {
+        roll_links(tr.links, (1.0f - alpha) * h.roll, rolled);
+        links = &rolled;
+    }
+    const uint32_t n = static_cast<uint32_t>(links->size());
     const Mat& c = h.cur;
-    // delta = inverse(cur) * blended, for a rigid (possibly uniformly scaled) hull matrix
-    Mat inv;
     alignas(16) float m[4][4], o[4][4] = {};
     for (int i = 0; i < 4; ++i) _mm_store_ps(m[i], c.r[i]);
     float l[3];
     for (int i = 0; i < 3; ++i) l[i] = m[i][0] * m[i][0] + m[i][1] * m[i][1] + m[i][2] * m[i][2];
-    if (!(l[0] > 1e-12f) || !(l[1] > 1e-12f) || !(l[2] > 1e-12f)) {
-        o_submit(pileff, id, tr.links.data(), static_cast<uint32_t>(tr.links.size()), tr.phase, &tr.hull.r[3]);
+    if (!h.moving || h.turn != tr.turn || !(l[0] > 1e-12f) || !(l[1] > 1e-12f) || !(l[2] > 1e-12f)) {
+        o_submit(pileff, id, links->data(), n, tr.phase, &tr.hull.r[3]);
         return;
     }
+    const Mat b = blend(h.prev, h.cur, alpha);
+    // delta = inverse(cur) * blended, for a rigid (possibly uniformly scaled) hull matrix
+    Mat inv;
     for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) o[i][j] = m[j][i] / l[j];
-    for (int j = 0; j < 3; ++j) o[3][j] = -(m[3][0] * o[0][j] + m[3][1] * o[1][j] + m[3][2] * o[2][j]);
-    o[3][3] = 1.0f;
     for (int i = 0; i < 4; ++i) inv.r[i] = _mm_load_ps(o[i]);
     // Work relative to the hull so map-sized coordinates do not cost precision.
-    tmp.resize(tr.links.size());
+    tmp.resize(n);
     Mat rot = mul({{inv.r[0], inv.r[1], inv.r[2], _mm_setr_ps(0, 0, 0, 1)}}, {{b.r[0], b.r[1], b.r[2], _mm_setr_ps(0, 0, 0, 1)}});
-    for (size_t i = 0; i < tr.links.size(); ++i) {
-        const Mat& k = tr.links[i];
+    for (uint32_t i = 0; i < n; ++i) {
+        const Mat& k = (*links)[i];
         Mat& d = tmp[i];
         for (int r = 0; r < 3; ++r) d.r[r] = xform(k.r[r], rot);
         const __m128 rel = _mm_sub_ps(k.r[3], c.r[3]); // w cancels
         d.r[3] = _mm_add_ps(xform(rel, rot), b.r[3]);
     }
-    o_submit(pileff, id, tmp.data(), static_cast<uint32_t>(tmp.size()), tr.phase, &b.r[3]);
+    o_submit(pileff, id, tmp.data(), n, tr.phase, &b.r[3]);
 }
 
 void __fastcall Detour_Submit(void* pileff, uint32_t id, const Mat* links, uint32_t n, uint32_t phase, const __m128* pos) {
@@ -271,6 +331,8 @@ void __fastcall Detour_Submit(void* pileff, uint32_t id, const Mat* links, uint3
         h.cur = tr.hull;
         h.turn = turn;
         h.moving = !same(h.prev, h.cur);
+        const float roll = belt_roll(reinterpret_cast<const uint8_t*>(pos - 3), h, known);
+        h.roll = closed_path(tr.links) ? roll : 0.0f;
     }
     submit_smoothed(pileff, id, tr);
 }
@@ -301,6 +363,102 @@ uint8_t __fastcall Detour_Follow(uint8_t* cam, void* target, float dt, const Mat
     return orig(cam, target, dt, &shown, up);
 }
 
+// A trail's last point always sits on its shell.
+float* trail_tip(uint8_t* eff, const TracerEntry& e) {
+    if (e.trail < 0) return nullptr;
+    uint8_t* type = *reinterpret_cast<uint8_t**>(eff + 0x1E8) + static_cast<size_t>(e.type) * 0x150;
+    if (!type[0x14E]) return nullptr;
+    const uint32_t* tr = *reinterpret_cast<uint32_t**>(type + 0x90) + static_cast<size_t>(e.trail) * 2;
+    const uint32_t n = tr[1] & 0xFFFF;
+    return n < 2 ? nullptr : *reinterpret_cast<float**>(type + 0x48) + (static_cast<size_t>(tr[0]) + n - 1) * 4;
+}
+void set_tip(float* tip, __m128 p) {
+    alignas(16) float f[4];
+    _mm_store_ps(f, p);
+    tip[0] = f[0]; tip[1] = f[1]; tip[2] = f[2]; // [3] is the point's age
+}
+
+// Put every shell where it is between the start and end of its last step. Its streak is the path since the last frame,
+// as in single-player, where every frame is a step. The simulation only writes these entries, and they are put back after
+// drawing.
+void place_tracers(uint8_t* eff) {
+    const uint32_t turn = g_turn.load(std::memory_order_relaxed);
+    const float alpha = g_alpha.load(std::memory_order_relaxed);
+    if (eff != g_tracer_eff) { g_tracers.clear(); g_tracer_eff = eff; }
+    const uint32_t* ids = *reinterpret_cast<uint32_t**>(eff + 0x1A0);
+    const uint32_t n = *reinterpret_cast<uint32_t*>(eff + 0x1AC);
+    auto* entries = *reinterpret_cast<TracerEntry**>(eff + 0x1D0);
+    const uint8_t* types = *reinterpret_cast<uint8_t**>(eff + 0x1E8);
+    for (uint32_t i = 0; i < n; ++i) {
+        TracerEntry& e = entries[ids[i]];
+        const __m128 p0 = _mm_loadu_ps(reinterpret_cast<float*>(&e.p0)), p1 = _mm_loadu_ps(reinterpret_cast<float*>(&e.p1));
+        const __m128 step = _mm_sub_ps(p1, p0);
+        const float len2 = dot3(step, step);
+        Tracer& t = g_tracers[ids[i]];
+        const __m128 c0 = _mm_sub_ps(p0, t.raw0), c1 = _mm_sub_ps(p1, t.raw1);
+        if (!t.drawn || dot3(c0, c0) != 0.0f || dot3(c1, c1) != 0.0f) {
+            const __m128 gap = _mm_sub_ps(p0, t.raw1);
+            t.drawn = t.drawn && dot3(gap, gap) < 0.25f + 0.0001f * len2; // same shell carrying on, not a ricochet
+            t.raw0 = p0; t.raw1 = p1;
+            t.turn = turn;
+        }
+        if (!(len2 > 1e-6f)) { t.head = p1; t.tail = p0; t.drawn = true; continue; }
+        const float a = t.turn != turn ? 1.0f : alpha < 0.02f ? 0.02f : alpha;
+        const __m128 head = _mm_add_ps(p0, _mm_mul_ps(step, _mm_set1_ps(a)));
+        const bool streak = types[static_cast<size_t>(e.type) * 0x150 + 0x14C] != 0; // otherwise a mesh of fixed length
+        if (!t.drawn) t.tail = p0;
+        else {
+            const __m128 d = _mm_sub_ps(head, t.head);
+            if (dot3(d, d) > 1e-6f) t.tail = t.head; // else the picture stands still: keep the last streak
+        }
+        t.head = head;
+        t.drawn = true;
+        g_tracer_restore.push_back({&e, {p0, p1}});
+        _mm_storeu_ps(reinterpret_cast<float*>(&e.p0), streak ? t.tail : _mm_sub_ps(head, step));
+        _mm_storeu_ps(reinterpret_cast<float*>(&e.p1), head);
+        if (float* tip = trail_tip(eff, e)) set_tip(tip, head);
+    }
+}
+
+void restore_tracers() {
+    for (auto& [e, p] : g_tracer_restore) {
+        _mm_storeu_ps(reinterpret_cast<float*>(&e->p0), p.first);
+        _mm_storeu_ps(reinterpret_cast<float*>(&e->p1), p.second);
+    }
+    g_tracer_restore.clear();
+}
+
+bool guarded(void (*fn)(uint8_t*), uint8_t* eff) {
+    __try { fn(eff); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { g_enabled = false; g_active.store(false); return false; }
+}
+
+void __fastcall Detour_TracerDraw(uint8_t* eff, float dt) {
+    if (g_active.load(std::memory_order_relaxed)) {
+        guarded(&place_tracers, eff);
+        g_tracer_turn = g_turn.load(std::memory_order_relaxed);
+    }
+    reinterpret_cast<TracerDraw_t>(g_hk_tracers.trampoline)(eff, dt);
+    if (!g_tracer_restore.empty()) restore_tracers();
+}
+
+void draw_again(uint8_t* eff) {
+    place_tracers(eff);
+    reinterpret_cast<TracerDraw_t>(g_hk_tracers.trampoline)(eff, 0.0f);
+}
+
+// The shell is gone: its trail must reach the point where it ended, and the id may be used again.
+void finish_tracer(uint8_t* eff, uint32_t id) {
+    __try {
+        const TracerEntry& e = (*reinterpret_cast<TracerEntry**>(eff + 0x1D0))[id];
+        if (float* tip = trail_tip(eff, e)) set_tip(tip, _mm_loadu_ps(reinterpret_cast<const float*>(&e.p1)));
+    } __except (EXCEPTION_EXECUTE_HANDLER) { g_enabled = false; g_active.store(false); }
+}
+void __fastcall Detour_TracerRemove(uint8_t* eff, uint32_t id) {
+    if (eff == g_tracer_eff && g_tracers.erase(id) && g_active.load(std::memory_order_relaxed)) finish_tracer(eff, id);
+    o_tracer_remove(eff, id);
+}
+
 double now_s() {
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
@@ -329,6 +487,7 @@ void on_frame(bool lockstep, bool had_turn) {
         g_active.store(on);
         g_turn.fetch_add(2); // forget poses from before
         g_tracks.clear();
+        g_tracers.clear();
         g_turn_start = 0.0;
     }
     if (!on) return;
@@ -385,6 +544,14 @@ void resubmit_tracks(void* pileff) {
     for (const auto& [id, tr] : g_tracks) submit_smoothed(pileff, id, tr);
 }
 
+// The engine rebuilds its tracer draw list only on turns. With no time passed this just builds it again.
+void redraw_tracers() {
+    if (!g_active.load(std::memory_order_relaxed) || !g_tracer_eff || g_tracers.empty() ||
+        g_tracer_turn != g_turn.load(std::memory_order_relaxed)) return;
+    guarded(&draw_again, g_tracer_eff);
+    restore_tracers();
+}
+
 void install(uintptr_t basic_render, uintptr_t adv_render, uintptr_t adv_game, uintptr_t basic_game) {
     if (g_installed || !basic_render || !adv_render || !adv_game || !basic_game) return;
     char env[8] = {};
@@ -399,7 +566,12 @@ void install(uintptr_t basic_render, uintptr_t adv_render, uintptr_t adv_game, u
     auto* pv = reinterpret_cast<uintptr_t*>(adv_game + PILEFF_VTABLE);
     // mov [rsp+8],rbx / mov [rsp+10h],rsi / push rdi / sub rsp,30h
     static const uint8_t kFollow[15] = {0x48,0x89,0x5C,0x24,0x08, 0x48,0x89,0x74,0x24,0x10, 0x57, 0x48,0x83,0xEC,0x30};
-    if (memcmp(reinterpret_cast<void*>(basic_game + CAM_FOLLOW_FN), kFollow, sizeof(kFollow)) != 0 ||
+    // mov rax,rsp / push rbp / push rbx / lea rbp,[rax-98h] / sub rsp,188h
+    static const uint8_t kTracers[19] = {0x48,0x8B,0xC4, 0x55, 0x53, 0x48,0x8D,0xA8,0x68,0xFF,0xFF,0xFF, 0x48,0x81,0xEC,0x88,0x01,0x00,0x00};
+    auto* tv = reinterpret_cast<uintptr_t*>(adv_game + TRACER_VTABLE);
+    if (memcmp(reinterpret_cast<void*>(adv_game + TRACER_DRAW_FN), kTracers, sizeof(kTracers)) != 0 ||
+        tv[TRACER_VT_REMOVE / 8] != adv_game + TRACER_REMOVE_FN ||
+        memcmp(reinterpret_cast<void*>(basic_game + CAM_FOLLOW_FN), kFollow, sizeof(kFollow)) != 0 ||
         gv[GOBJ_VT_NODE / 8] != basic_render + GOBJ_NODE_FN || gv[GOBJ_VT_BONES / 8] != basic_render + GOBJ_BONES_FN ||
         pv[PILEFF_VT_SUBMIT / 8] != adv_game + PILEFF_SUBMIT_FN) {
         LOG_WARN("Unit smoothing disabled: unknown game build or a function already hooked by another mod");
@@ -409,6 +581,8 @@ void install(uintptr_t basic_render, uintptr_t adv_render, uintptr_t adv_game, u
     g_scene_hi = adv_render + SCENE_HI;
     const bool ok =
         hook::install_inline(g_hk_follow, reinterpret_cast<void*>(basic_game + CAM_FOLLOW_FN), reinterpret_cast<void*>(&Detour_Follow), 15) &&
+        hook::install_inline(g_hk_tracers, reinterpret_cast<void*>(adv_game + TRACER_DRAW_FN), reinterpret_cast<void*>(&Detour_TracerDraw), 19) &&
+        hook::swap_vtable_slot(tv, TRACER_VT_REMOVE, reinterpret_cast<void*>(&Detour_TracerRemove), reinterpret_cast<void**>(&o_tracer_remove), true) &&
         hook::swap_vtable_slot(gv, GOBJ_VT_NODE, reinterpret_cast<void*>(&Detour_Node), reinterpret_cast<void**>(&o_node), true) &&
         hook::swap_vtable_slot(gv, GOBJ_VT_BONES, reinterpret_cast<void*>(&Detour_Bones), reinterpret_cast<void**>(&o_bones), true) &&
         hook::swap_vtable_slot(pv, PILEFF_VT_SUBMIT, reinterpret_cast<void*>(&Detour_Submit), reinterpret_cast<void**>(&o_submit), true);
