@@ -1294,7 +1294,7 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
         } else if (all_green) {
             bnr_r = 0.06f; bnr_g = 0.18f; bnr_b = 0.10f;
             bar_r = 0.28f; bar_g = 0.90f; bar_b = 0.42f;
-            snprintf(b_line1, sizeof(b_line1), "ALL GREEN -- VERSION, MODS & 18 SIM SETTINGS MATCH! (AUTO-PASS)");
+            snprintf(b_line1, sizeof(b_line1), "ALL GREEN -- VERSION, MODS & %zu SIM SETTINGS MATCH! (AUTO-PASS)", proto::SIM_OPT_COUNT);
             snprintf(b_line2, sizeof(b_line2), "%s",
                      pb.local_backup_active
                          ? "YOUR ORIGINAL USER_OPTS IS BACKED UP AND WILL AUTO-RESTORE AFTER BATTLE"
@@ -1375,8 +1375,10 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
         push_text(col_host, tbl_y + 8.0f, 1.05f, "HOST", 0.94f, 0.78f, 0.32f, a, sw, sh);
         push_text(col_cli,  tbl_y + 8.0f, 1.05f, "CLIENT", 0.30f, 0.86f, 0.96f, a, sw, sh);
         // Filter & page controls right in the table header
+        char all_lbl[16];
+        snprintf(all_lbl, sizeof(all_lbl), "ALL (%zu)", proto::SIM_OPT_COUNT);
         if (ui_button(cx + cw - 178.0f, tbl_y + 3.0f, 92.0f, 20.0f,
-                      g_pb_diffs_only ? "DIFFS ONLY" : "ALL (18)", 0.98f,
+                      g_pb_diffs_only ? "DIFFS ONLY" : all_lbl, 0.98f,
                       0.94f, 0.76f, 0.28f, g_pb_diffs_only, false, a, sw, sh)) {
             g_pb_diffs_only = !g_pb_diffs_only;
             g_pb_page = 0;
@@ -1410,8 +1412,10 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
         }
 
         if (rows.empty()) {
+            char ok_txt[64];
+            snprintf(ok_txt, sizeof(ok_txt), "0 DIFFERENCES -- ALL %zu SIMULATION SETTINGS MATCH!", proto::SIM_OPT_COUNT);
             push_text_centered(cx, tbl_y + 32.0f, cw, tbl_h - 36.0f, 1.20f,
-                               "0 DIFFERENCES -- ALL 18 SIMULATION SETTINGS MATCH!",
+                               ok_txt,
                                0.34f, 0.90f, 0.46f, a, sw, sh);
         } else {
             int start_i = g_pb_page * ROWS_PER_PAGE;

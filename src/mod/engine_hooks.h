@@ -21,6 +21,9 @@ namespace rva {
     constexpr uintptr_t MAIN_ENV_VTABLE           = 0x3C5B8; // i_env vtable (+0x20=get_blood, +0x28=get_pop_turret)
     constexpr size_t    ENV_VT_GET_BLOOD          = 0x20;
     constexpr size_t    ENV_VT_GET_POP_TURRET     = 0x28;
+    constexpr uintptr_t MAIN_ENV_GET_HORIZON      = 0x0D6D0; // int (i_env*) -> clamp([env+0x1550] ext_horizont + [env+0x1554], 0, 3)
+    constexpr size_t    ENV_VT_GET_HORIZON        = 0x30;
+    constexpr size_t    ENV_OFF_HORIZON_SHIFT     = 0x1554;
     constexpr size_t    CTRLTIMER_VT_SET_SPEED    = 0x18;
     constexpr size_t    CTRLTIMER_VT_SET_PAUSED   = 0x28;
     constexpr size_t    CTRLTIMER_VT_GET_MODE     = 0x40;

@@ -6,7 +6,7 @@
 namespace gtmf::proto {
 
 constexpr uint32_t MAGIC = 0x47544D50; // "GTMP"
-constexpr uint16_t PROTOCOL_VERSION = 7;
+constexpr uint16_t PROTOCOL_VERSION = 8;
 constexpr uint16_t DEFAULT_PORT = 27055;
 
 // Lockstep defaults: 50 ms sim step (20 Hz), 4-turn input delay (200 ms, WAN-ready)
@@ -52,7 +52,7 @@ enum class MsgType : uint16_t {
     ShutdownBridge      = 46,  // mod -> bridge: cleanly stop co-op session from in-game menu
 
     // Pre-Battle Settings Comparison, Bidirectional Sync & Mutual Agreement (Protocol v5)
-    PreBattleSync       = 50,  // peer <-> peer: PreBattlePeerInfo (version, user mods, 18 sim opts, agreed)
+    PreBattleSync       = 50,  // peer <-> peer: PreBattlePeerInfo (version, user mods, sim opts, agreed)
     PreBattleState      = 51,  // bridge -> mod: full side-by-side Host vs Client PreBattleStatePayload
     PreBattleAction     = 52,  // mod -> bridge (and peer <-> peer): PreBattleActionPayload
 
@@ -74,7 +74,7 @@ struct PacketHeader {
 constexpr size_t HELLO_PAYLOAD_V1_SIZE = 36;
 constexpr size_t HELLO_PAYLOAD_V2_SIZE = 52;
 
-constexpr size_t SIM_OPT_COUNT = 18;
+constexpr size_t SIM_OPT_COUNT = 19;
 inline constexpr const char* kSimOptNames[SIM_OPT_COUNT] = {
     "ai_level",
     "ai_full_info",
@@ -94,6 +94,7 @@ inline constexpr const char* kSimOptNames[SIM_OPT_COUNT] = {
     "ext_parts",
     "trim_parts",
     "adv_snd_phys",
+    "show_enemy", // decides how long a spotted enemy stays "on screen", which gates soldiers' random draws
 };
 inline constexpr const char* kSimOptBlocks[SIM_OPT_COUNT] = {
     "i_aicolonel:aicolonel",
@@ -114,10 +115,11 @@ inline constexpr const char* kSimOptBlocks[SIM_OPT_COUNT] = {
     "i_partsys:partsys",
     "i_partsys:partsys",
     "i_shellphys:shellphys",
+    "i_visman:visman",
 };
 inline constexpr char kSimOptTypes[SIM_OPT_COUNT] = {
     'u', 'u', 'u', 'b', 'b', 'u', 'u', 'b', 'u', 'b',
-    'u', 'b', 'u', 'f', 'f', 'b', 'u', 'b',
+    'u', 'b', 'u', 'f', 'f', 'b', 'u', 'b', 'b',
 };
 inline constexpr const char* kSimOptLabels[SIM_OPT_COUNT] = {
     "AI LEVEL",
@@ -138,6 +140,7 @@ inline constexpr const char* kSimOptLabels[SIM_OPT_COUNT] = {
     "EXTRA PARTICLES",
     "TRIM PARTICLES",
     "ADV SOUND PHYS",
+    "SHOW ENEMIES",
 };
 
 constexpr uint32_t HELLO_FLAG_SESSION_ABORTED = 1u << 0;
@@ -256,7 +259,7 @@ struct PeerOrderFlashPayload {
 
 enum PreBattleActionKind : uint8_t {
     PB_ACT_RESCAN         = 1,  // Re-read local user_opts.cfgpack & paths.cfgpack
-    PB_ACT_ADOPT_PEER     = 2,  // Backup local user_opts.cfgpack and adopt peer's 18 sim opts (both directions!)
+    PB_ACT_ADOPT_PEER     = 2,  // Backup local user_opts.cfgpack and adopt peer's sim opts (both directions!)
     PB_ACT_RESTORE_BACKUP = 3,  // Restore local user_opts.cfgpack from .coop_backup
     PB_ACT_TOGGLE_AGREE   = 4,  // Toggle local mutual agreement flag
     PB_ACT_REQUEST_REVIEW = 5,  // Open PRE-BATTLE comparison tab on both Host and Client
@@ -278,7 +281,7 @@ struct PreBattleStatePayload {
     uint8_t        client_agreed;
     uint8_t        review_requested;    // 1 when Host tried launching with diffs -> auto-open PRE-BATTLE tab
     uint8_t        local_backup_active; // 1 if local .coop_backup is active and will auto-restore after battle
-    uint8_t        all_green;           // 1 if version + user mods + all 18 sim opts match identically
+    uint8_t        all_green;           // 1 if version + user mods + all sim opts match identically
     uint8_t        sim_diff_count;      // 0..SIM_OPT_COUNT
     uint8_t        reserved;
     uint16_t       host_version;

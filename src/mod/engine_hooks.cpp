@@ -405,6 +405,11 @@ EnvGetBool_t g_orig_EnvGetBlood     = nullptr;
 EnvGetBool_t g_orig_EnvGetPopTurret = nullptr;
 std::atomic<int> g_override_blood{-1};      // -1 = use local, 0/1 = Host synced value
 std::atomic<int> g_override_pop_turret{-1}; // -1 = use local, 0/1 = Host synced value
+// "Horizon range" also sets how far units SEE (weather sight distance, i_target), and i_env caches it at startup,
+// before the in-memory user_opts patch. Without this the Client kept its own sight range.
+using EnvGetInt_t = int(__fastcall*)(void* env);
+EnvGetInt_t g_orig_EnvGetHorizon = nullptr;
+std::atomic<int> g_override_horizon{-1};    // -1 = use local, else Host synced value
 
 uint8_t __fastcall Detour_EnvGetBlood(void* env) {
     int ov = g_override_blood.load();
@@ -422,26 +427,39 @@ uint8_t __fastcall Detour_EnvGetPopTurret(void* env) {
     return g_orig_EnvGetPopTurret ? g_orig_EnvGetPopTurret(env) : 0;
 }
 
+int __fastcall Detour_EnvGetHorizon(void* env) {
+    int ov = g_override_horizon.load();
+    if (env && ov >= 0 && g_is_tacgame.load() && !coop::LockstepManager::instance().is_host()) {
+        int v = ov + *reinterpret_cast<const int*>(reinterpret_cast<uintptr_t>(env) + rva::ENV_OFF_HORIZON_SHIFT);
+        return v < 0 ? 0 : (v > 3 ? 3 : v);
+    }
+    return g_orig_EnvGetHorizon ? g_orig_EnvGetHorizon(env) : 0;
+}
+
 void hook_env_pop_turret_vtable(uintptr_t base_main) {
     if (!base_main || g_orig_EnvGetPopTurret) return;
     auto** vt = reinterpret_cast<void**>(base_main + rva::MAIN_ENV_VTABLE);
     void* expected_blood = reinterpret_cast<void*>(base_main + rva::MAIN_ENV_GET_BLOOD);
     void* expected_pop   = reinterpret_cast<void*>(base_main + rva::MAIN_ENV_GET_POP_TURRET);
     if (vt[rva::ENV_VT_GET_BLOOD / 8] != expected_blood ||
-        vt[rva::ENV_VT_GET_POP_TURRET / 8] != expected_pop) {
+        vt[rva::ENV_VT_GET_POP_TURRET / 8] != expected_pop ||
+        vt[rva::ENV_VT_GET_HORIZON / 8] != reinterpret_cast<void*>(base_main + rva::MAIN_ENV_GET_HORIZON)) {
         LOG_WARN("Skipped i_env vtable hook: signature mismatch");
         return;
     }
     DWORD old_prot = 0;
     void** slot_blood = &vt[rva::ENV_VT_GET_BLOOD / 8];
     void** slot_pop   = &vt[rva::ENV_VT_GET_POP_TURRET / 8];
-    if (VirtualProtect(slot_blood, 2 * sizeof(void*), PAGE_READWRITE, &old_prot)) {
+    void** slot_horizon = &vt[rva::ENV_VT_GET_HORIZON / 8];
+    if (VirtualProtect(slot_blood, 3 * sizeof(void*), PAGE_READWRITE, &old_prot)) {
+        g_orig_EnvGetHorizon   = reinterpret_cast<EnvGetInt_t>(*slot_horizon);
+        *slot_horizon = reinterpret_cast<void*>(&Detour_EnvGetHorizon);
         g_orig_EnvGetBlood     = reinterpret_cast<EnvGetBool_t>(*slot_blood);
         g_orig_EnvGetPopTurret = reinterpret_cast<EnvGetBool_t>(*slot_pop);
         *slot_blood = reinterpret_cast<void*>(&Detour_EnvGetBlood);
         *slot_pop   = reinterpret_cast<void*>(&Detour_EnvGetPopTurret);
-        VirtualProtect(slot_blood, 2 * sizeof(void*), old_prot, &old_prot);
-        LOG_INFO("Hooked i_env vtable (+0x20 get_blood, +0x28 get_pop_turret) for early Client sim-opt parity");
+        VirtualProtect(slot_blood, 3 * sizeof(void*), old_prot, &old_prot);
+        LOG_INFO("Hooked i_env vtable (+0x20 get_blood, +0x28 get_pop_turret, +0x30 get_horizon) for early Client sim-opt parity");
     }
 }
 
@@ -451,15 +469,18 @@ void unhook_env_pop_turret_vtable(uintptr_t base_main) {
     void** slot_blood = &vt[rva::ENV_VT_GET_BLOOD / 8];
     void** slot_pop   = &vt[rva::ENV_VT_GET_POP_TURRET / 8];
     DWORD old_prot = 0;
-    if (VirtualProtect(slot_blood, 2 * sizeof(void*), PAGE_READWRITE, &old_prot)) {
+    if (VirtualProtect(slot_blood, 3 * sizeof(void*), PAGE_READWRITE, &old_prot)) {
+        if (g_orig_EnvGetHorizon) vt[rva::ENV_VT_GET_HORIZON / 8] = reinterpret_cast<void*>(g_orig_EnvGetHorizon);
         if (g_orig_EnvGetBlood) *slot_blood = reinterpret_cast<void*>(g_orig_EnvGetBlood);
         *slot_pop = reinterpret_cast<void*>(g_orig_EnvGetPopTurret);
-        VirtualProtect(slot_blood, 2 * sizeof(void*), old_prot, &old_prot);
+        VirtualProtect(slot_blood, 3 * sizeof(void*), old_prot, &old_prot);
     }
     g_orig_EnvGetBlood = nullptr;
     g_orig_EnvGetPopTurret = nullptr;
     g_override_blood.store(-1);
     g_override_pop_turret.store(-1);
+    g_orig_EnvGetHorizon = nullptr;
+    g_override_horizon.store(-1);
 }
 
 std::atomic<bool> g_audio_activate_ensured{false};
@@ -1881,6 +1902,8 @@ void __fastcall Detour_SetBattleSeed(void* objman, uint32_t seed) {
                     g_override_pop_turret.store(host_opts.values[k] ? 1 : 0);
                 } else if (strcmp(proto::kSimOptNames[k], "blood") == 0) {
                     g_override_blood.store(host_opts.values[k] ? 1 : 0);
+                } else if (strcmp(proto::kSimOptNames[k], "ext_horizont") == 0) {
+                    g_override_horizon.store(static_cast<int>(host_opts.values[k] > 3 ? 3 : host_opts.values[k]));
                 }
             }
             std::string rel_opts = resolve_active_user_opts_relpath();
