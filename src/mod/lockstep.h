@@ -104,6 +104,12 @@ public:
     bool has_synced_seed(uint32_t& out_seed) const;
     bool has_synced_sim_opts(proto::SimOptsPayload& out_opts) const;
 
+    // Pre-Battle Settings Comparison, Bidirectional Sync & Agreement (Protocol v5)
+    bool get_prebattle_state(proto::PreBattleStatePayload& out) const;
+    bool is_prebattle_cleared() const;
+    void send_prebattle_action(proto::PreBattleActionKind action);
+    bool consume_pending_prebattle_review();
+
     // Called from adv_interf order capture hook
     void on_local_order_captured(const uint8_t* data, size_t len);
     // Called from adv_interf placement end / start battle hook
@@ -154,6 +160,10 @@ private:
     std::atomic<uint32_t> m_synced_seed{0};
     bool m_has_synced_sim_opts = false;
     proto::SimOptsPayload m_synced_sim_opts{};
+    bool m_has_prebattle = false;
+    proto::PreBattleStatePayload m_prebattle{};
+    std::atomic<bool> m_pending_pb_review{false};
+    bool m_prev_pb_review_flag = false;
     std::atomic<bool> m_pending_client_launch{false};
     std::atomic<bool> m_battle_loaded_sent{false};
     std::atomic<bool> m_pending_start_battle{false};

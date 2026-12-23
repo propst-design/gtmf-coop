@@ -2,6 +2,7 @@
 #include "lockstep.h"
 #include "engine_hooks.h"
 #include "plugin_host.h"
+#include "../common/azcf_opts.h"
 #include "../common/hook.h"
 #include "../common/log.h"
 
@@ -58,7 +59,7 @@ struct Vertex2D {
     float r, g, b, a;
 };
 
-constexpr size_t MAX_VERTS = 65536;
+constexpr size_t MAX_VERTS = 262144;
 
 const char* g_hlsl = R"(
 struct VSIn {
@@ -252,6 +253,9 @@ void set_menu_open(bool open, const coop::HudSnapshot* snap_opt = nullptr) {
         ::ClipCursor(nullptr);
         if (snap_opt && snap_opt->lockstep_active) {
             g_menu_tab = 1; // Default to BATTLE tab when inside an active Co-op battle
+        } else if (snap_opt && snap_opt->peer_connected && !coop::LockstepManager::instance().is_tacgame() &&
+                   !coop::LockstepManager::instance().is_prebattle_cleared()) {
+            g_menu_tab = 3; // Auto-focus PRE-BATTLE review tab when settings/mods differ in lobby!
         } else {
             g_menu_tab = 0; // Default to SESSION tab in Main Menu or when offline
         }
@@ -978,8 +982,12 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
     // Soft translucent vignette behind modal
     push_rect(0.0f, 0.0f, sw, sh, 0.02f, 0.03f, 0.025f, 0.52f * a, sw, sh);
 
-    float mw = 640.0f;
-    float mh = plugin_host::has_battle_tab_plugins() ? 566.0f : 492.0f;
+    static bool g_pb_diffs_only = false;
+    static int  g_pb_page = 0;
+
+    float mw = (g_menu_tab == 3) ? 684.0f : 640.0f;
+    float mh = (g_menu_tab == 3) ? (engine::has_pending_host_battle_launch() ? 586.0f : 542.0f)
+                                 : (plugin_host::has_battle_tab_plugins() ? 566.0f : 492.0f);
     if (mw > sw - 28.0f) mw = sw - 28.0f;
     if (mh > sh - 28.0f) mh = sh - 28.0f;
     float mx = (sw - mw) * 0.5f;
@@ -1021,17 +1029,28 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
         return;
     }
 
-    // 3 Navigation Tabs
+    // 4 Navigation Tabs (SESSION | PRE-BATTLE | BATTLE | MARKERS & HUD)
+    proto::PreBattleStatePayload pb_nav{};
+    bool has_pb_nav = coop::LockstepManager::instance().get_prebattle_state(pb_nav) && pb_nav.peer_received != 0;
+    bool pb_needs_review = has_pb_nav && !pb_nav.all_green && !(pb_nav.host_agreed && pb_nav.client_agreed);
+
     float tx = mx + 16.0f;
     float ty = my + 52.0f;
-    float tw = (mw - 48.0f) / 3.0f;
-    if (ui_button(tx, ty, tw, 30.0f, "SESSION", 1.35f, 0.94f, 0.76f, 0.28f, g_menu_tab == 0, false, a, sw, sh)) {
+    float tw = (mw - 32.0f - 24.0f) / 4.0f;
+    if (ui_button(tx, ty, tw, 30.0f, "SESSION", 1.28f, 0.94f, 0.76f, 0.28f, g_menu_tab == 0, false, a, sw, sh)) {
         g_menu_tab = 0; g_active_field = -1;
     }
-    if (ui_button(tx + tw + 8.0f, ty, tw, 30.0f, "BATTLE", 1.35f, 0.94f, 0.76f, 0.28f, g_menu_tab == 1, false, a, sw, sh)) {
+    const char* pb_lbl = pb_needs_review ? "PRE-BATTLE (!)" : (has_pb_nav && pb_nav.all_green ? "PRE-BATTLE [OK]" : "PRE-BATTLE");
+    float pbr = pb_needs_review ? 0.96f : (has_pb_nav && pb_nav.all_green ? 0.30f : 0.94f);
+    float pbg = pb_needs_review ? 0.44f : (has_pb_nav && pb_nav.all_green ? 0.88f : 0.76f);
+    float pbb = pb_needs_review ? 0.20f : (has_pb_nav && pb_nav.all_green ? 0.44f : 0.28f);
+    if (ui_button(tx + (tw + 8.0f), ty, tw, 30.0f, pb_lbl, 1.18f, pbr, pbg, pbb, g_menu_tab == 3, false, a, sw, sh)) {
+        g_menu_tab = 3; g_active_field = -1;
+    }
+    if (ui_button(tx + (tw + 8.0f) * 2.0f, ty, tw, 30.0f, "BATTLE", 1.28f, 0.94f, 0.76f, 0.28f, g_menu_tab == 1, false, a, sw, sh)) {
         g_menu_tab = 1; g_active_field = -1;
     }
-    if (ui_button(tx + (tw + 8.0f) * 2.0f, ty, tw, 30.0f, "MARKERS & HUD", 1.35f, 0.94f, 0.76f, 0.28f, g_menu_tab == 2, false, a, sw, sh)) {
+    if (ui_button(tx + (tw + 8.0f) * 3.0f, ty, tw, 30.0f, "MARKERS & HUD", 1.15f, 0.94f, 0.76f, 0.28f, g_menu_tab == 2, false, a, sw, sh)) {
         g_menu_tab = 2; g_active_field = -1;
     }
 
@@ -1250,6 +1269,233 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
                                                     : "START A BATTLE TO ACTIVATE LOCKSTEP CONTROLS",
                                0.72f, 0.92f, 0.74f, a, sw, sh);
         }
+    } else if (g_menu_tab == 3) {
+        // --- TAB 3: PRE-BATTLE VISUAL COMPARISON, BIDIRECTIONAL SYNC & AGREEMENT ---
+        auto& ls = coop::LockstepManager::instance();
+        proto::PreBattleStatePayload pb{};
+        bool has_pb = ls.get_prebattle_state(pb);
+        bool linked = snap.bridge_connected && snap.peer_connected && has_pb && pb.peer_received != 0;
+        bool ver_ok  = linked && (pb.host_version == pb.client_version);
+        bool mods_ok = linked && (pb.host_mods_crc == pb.client_mods_crc);
+        bool all_green = linked && (pb.all_green != 0);
+        bool both_agreed = linked && (pb.host_agreed != 0) && (pb.client_agreed != 0);
+        bool cleared = all_green || both_agreed;
+
+        // 1. Top status banner (42px)
+        float bnr_r = 0.09f, bnr_g = 0.11f, bnr_b = 0.10f;
+        float bar_r = 0.55f, bar_g = 0.62f, bar_b = 0.54f;
+        char b_line1[128], b_line2[128];
+        if (!linked) {
+            snprintf(b_line1, sizeof(b_line1), "PRE-BATTLE CHECK: WAITING FOR PARTNER CONNECTION");
+            snprintf(b_line2, sizeof(b_line2), "CONNECT IN SESSION TAB TO COMPARE MODS & SIMULATION SETTINGS");
+        } else if (all_green) {
+            bnr_r = 0.06f; bnr_g = 0.18f; bnr_b = 0.10f;
+            bar_r = 0.28f; bar_g = 0.90f; bar_b = 0.42f;
+            snprintf(b_line1, sizeof(b_line1), "ALL GREEN -- VERSION, MODS & 18 SIM SETTINGS MATCH! (AUTO-PASS)");
+            snprintf(b_line2, sizeof(b_line2), "%s",
+                     pb.local_backup_active
+                         ? "YOUR ORIGINAL USER_OPTS IS BACKED UP AND WILL AUTO-RESTORE AFTER BATTLE"
+                         : "HOST CAN START ANY BATTLE IMMEDIATELY WITH ZERO MISMATCHES");
+        } else if (both_agreed) {
+            bnr_r = 0.16f; bnr_g = 0.14f; bnr_b = 0.06f;
+            bar_r = 0.94f; bar_g = 0.78f; bar_b = 0.28f;
+            snprintf(b_line1, sizeof(b_line1), "MUTUAL AGREEMENT REACHED -- READY TO LAUNCH");
+            snprintf(b_line2, sizeof(b_line2), "BOTH PLAYERS REVIEWED DIFFERENCES AND AGREED TO PROCEED");
+        } else {
+            bnr_r = 0.28f; bnr_g = 0.12f; bnr_b = 0.06f;
+            bar_r = 0.96f; bar_g = 0.42f; bar_b = 0.20f;
+            snprintf(b_line1, sizeof(b_line1), "REVIEW REQUIRED: %s%s%u SIM SETTING(S) DIFFER",
+                     ver_ok ? "" : "VERSION DIFF | ",
+                     mods_ok ? "" : "MODS DIFF | ",
+                     static_cast<unsigned>(pb.sim_diff_count));
+            snprintf(b_line2, sizeof(b_line2), "SYNC IN EITHER DIRECTION BELOW OR BOTH CLICK AGREE BEFORE LAUNCH");
+        }
+        push_rect(cx, cy, cw, 42.0f, bnr_r, bnr_g, bnr_b, 0.94f * a, sw, sh);
+        push_border(cx, cy, cw, 42.0f, 1.0f, bar_r, bar_g, bar_b, 0.85f * a, sw, sh);
+        push_rect(cx, cy, 4.0f, 42.0f, bar_r, bar_g, bar_b, 0.98f * a, sw, sh);
+        push_text(cx + 12.0f, cy + 7.0f, 1.22f, b_line1, 0.97f, 0.97f, 0.92f, a, sw, sh);
+        push_text(cx + 12.0f, cy + 25.0f, 1.02f, b_line2, 0.80f, 0.86f, 0.76f, a, sw, sh);
+
+        // Column X positions across cw (~652px)
+        float col_name = cx + 10.0f;
+        float col_host = cx + 228.0f;
+        float col_cli  = cx + 408.0f;
+        float col_stat = cx + cw - 74.0f;
+
+        // 2. Core Compatibility Box: Co-op Version + Active User Mods (52px)
+        float core_y = cy + 48.0f;
+        push_rect(cx, core_y, cw, 50.0f, 0.08f, 0.10f, 0.09f, 0.92f * a, sw, sh);
+        push_border(cx, core_y, cw, 50.0f, 1.0f, 0.28f, 0.34f, 0.26f, 0.80f * a, sw, sh);
+        // Row A: Protocol Version
+        char hv_s[32], cv_s[32];
+        snprintf(hv_s, sizeof(hv_s), linked || snap.is_host ? "PROTO v%u" : "--",
+                 linked ? pb.host_version : static_cast<unsigned>(proto::PROTOCOL_VERSION));
+        snprintf(cv_s, sizeof(cv_s), linked || !snap.is_host ? "PROTO v%u" : "--",
+                 linked ? pb.client_version : static_cast<unsigned>(proto::PROTOCOL_VERSION));
+        push_text(col_name, core_y + 7.0f, 1.08f, "CO-OP PROTOCOL", 0.76f, 0.82f, 0.72f, a, sw, sh);
+        push_text(col_host, core_y + 7.0f, 1.08f, hv_s, 0.94f, 0.95f, 0.88f, a, sw, sh);
+        push_text(col_cli,  core_y + 7.0f, 1.08f, cv_s, 0.94f, 0.95f, 0.88f, a, sw, sh);
+        if (linked) {
+            push_text(col_stat, core_y + 7.0f, 1.08f, ver_ok ? "MATCH" : "DIFF!",
+                      ver_ok ? 0.32f : 0.98f, ver_ok ? 0.92f : 0.30f, ver_ok ? 0.44f : 0.24f, a, sw, sh);
+        }
+        // Row B: Active User Mods (priority >= 5, DLCs excluded)
+        auto trunc_str = [](const char* src, char* dst, size_t max_chars) {
+            if (!src || !src[0]) { snprintf(dst, max_chars + 1, "--"); return; }
+            size_t n = strlen(src);
+            if (n <= max_chars) { memcpy(dst, src, n + 1); return; }
+            memcpy(dst, src, max_chars - 2);
+            dst[max_chars - 2] = '.'; dst[max_chars - 1] = '.'; dst[max_chars] = '\0';
+        };
+        char hm_s[32], cm_s[32];
+        trunc_str(has_pb ? pb.host_mods_summary : "--", hm_s, 24);
+        trunc_str(has_pb ? pb.client_mods_summary : "--", cm_s, 24);
+        if (linked && !mods_ok) {
+            push_rect(cx + 1.0f, core_y + 24.0f, cw - 2.0f, 24.0f, 0.34f, 0.14f, 0.06f, 0.72f * a, sw, sh);
+        }
+        push_text(col_name, core_y + 29.0f, 1.08f, "USER MODS (ORDER)", 0.76f, 0.82f, 0.72f, a, sw, sh);
+        push_text(col_host, core_y + 29.0f, 1.05f, hm_s, 0.94f, 0.95f, 0.88f, a, sw, sh);
+        push_text(col_cli,  core_y + 29.0f, 1.05f, cm_s, 0.94f, 0.95f, 0.88f, a, sw, sh);
+        if (linked) {
+            push_text(col_stat, core_y + 29.0f, 1.08f, mods_ok ? "MATCH" : "DIFF!",
+                      mods_ok ? 0.32f : 0.98f, mods_ok ? 0.92f : 0.30f, mods_ok ? 0.44f : 0.24f, a, sw, sh);
+        }
+
+        // 3. Gameplay / Simulation Options Comparison Table (diffs sorted first!)
+        float tbl_y = core_y + 56.0f;
+        float tbl_h = 216.0f;
+        push_rect(cx, tbl_y, cw, tbl_h, 0.05f, 0.07f, 0.06f, 0.92f * a, sw, sh);
+        push_border(cx, tbl_y, cw, tbl_h, 1.0f, 0.28f, 0.34f, 0.26f, 0.80f * a, sw, sh);
+        // Header strip (26px)
+        push_rect(cx + 1.0f, tbl_y + 1.0f, cw - 2.0f, 25.0f, 0.10f, 0.13f, 0.11f, 0.95f * a, sw, sh);
+        push_text(col_name, tbl_y + 8.0f, 1.05f, "GAMEPLAY / SIM OPTION", 0.94f, 0.78f, 0.32f, a, sw, sh);
+        push_text(col_host, tbl_y + 8.0f, 1.05f, "HOST", 0.94f, 0.78f, 0.32f, a, sw, sh);
+        push_text(col_cli,  tbl_y + 8.0f, 1.05f, "CLIENT", 0.30f, 0.86f, 0.96f, a, sw, sh);
+        // Filter & page controls right in the table header
+        if (ui_button(cx + cw - 178.0f, tbl_y + 3.0f, 92.0f, 20.0f,
+                      g_pb_diffs_only ? "DIFFS ONLY" : "ALL (18)", 0.98f,
+                      0.94f, 0.76f, 0.28f, g_pb_diffs_only, false, a, sw, sh)) {
+            g_pb_diffs_only = !g_pb_diffs_only;
+            g_pb_page = 0;
+        }
+
+        // Build ordered row list: diffs ALWAYS first, then matches
+        std::vector<size_t> rows;
+        rows.reserve(proto::SIM_OPT_COUNT);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (size_t k = 0; k < proto::SIM_OPT_COUNT; ++k) {
+                bool hv = has_pb && ((pb.host_opts.valid_mask & (1u << k)) != 0);
+                bool cv = has_pb && ((pb.client_opts.valid_mask & (1u << k)) != 0);
+                bool is_diff = linked && hv && cv && (pb.host_opts.values[k] != pb.client_opts.values[k]);
+                if (pass == 0 && is_diff) rows.push_back(k);
+                if (pass == 1 && !is_diff && !g_pb_diffs_only) rows.push_back(k);
+            }
+        }
+        constexpr int ROWS_PER_PAGE = 9;
+        int total_pages = rows.empty() ? 1 : static_cast<int>((rows.size() + ROWS_PER_PAGE - 1) / ROWS_PER_PAGE);
+        if (g_pb_page >= total_pages) g_pb_page = total_pages - 1;
+        if (g_pb_page < 0) g_pb_page = 0;
+
+        char pg_s[16];
+        snprintf(pg_s, sizeof(pg_s), "%d/%d", g_pb_page + 1, total_pages);
+        if (ui_button(cx + cw - 82.0f, tbl_y + 3.0f, 22.0f, 20.0f, "<", 1.05f, 0.76f, 0.82f, 0.70f, false, g_pb_page == 0, a, sw, sh)) {
+            g_pb_page--;
+        }
+        push_text_centered(cx + cw - 58.0f, tbl_y + 3.0f, 32.0f, 20.0f, 0.98f, pg_s, 0.84f, 0.88f, 0.80f, a, sw, sh);
+        if (ui_button(cx + cw - 24.0f, tbl_y + 3.0f, 22.0f, 20.0f, ">", 1.05f, 0.76f, 0.82f, 0.70f, false, g_pb_page + 1 >= total_pages, a, sw, sh)) {
+            g_pb_page++;
+        }
+
+        if (rows.empty()) {
+            push_text_centered(cx, tbl_y + 32.0f, cw, tbl_h - 36.0f, 1.20f,
+                               "0 DIFFERENCES -- ALL 18 SIMULATION SETTINGS MATCH!",
+                               0.34f, 0.90f, 0.46f, a, sw, sh);
+        } else {
+            int start_i = g_pb_page * ROWS_PER_PAGE;
+            for (int r = 0; r < ROWS_PER_PAGE && (start_i + r) < static_cast<int>(rows.size()); ++r) {
+                size_t k = rows[start_i + r];
+                float ry = tbl_y + 28.0f + r * 20.5f;
+                bool hv = has_pb && ((pb.host_opts.valid_mask & (1u << k)) != 0);
+                bool cv = has_pb && ((pb.client_opts.valid_mask & (1u << k)) != 0);
+                bool is_diff = linked && hv && cv && (pb.host_opts.values[k] != pb.client_opts.values[k]);
+                if (is_diff) {
+                    push_rect(cx + 2.0f, ry, cw - 4.0f, 19.5f, 0.34f, 0.14f, 0.06f, 0.78f * a, sw, sh);
+                } else if (r & 1) {
+                    push_rect(cx + 2.0f, ry, cw - 4.0f, 19.5f, 0.08f, 0.10f, 0.09f, 0.55f * a, sw, sh);
+                }
+                char hval[24] = "--", cval[24] = "--";
+                if (hv) gtmf::azcf::format_sim_opt_value(k, pb.host_opts.values[k], hval, sizeof(hval));
+                if (cv) gtmf::azcf::format_sim_opt_value(k, pb.client_opts.values[k], cval, sizeof(cval));
+
+                push_text(col_name, ry + 5.0f, 1.05f, proto::kSimOptLabels[k],
+                          is_diff ? 1.0f : 0.84f, is_diff ? 0.92f : 0.88f, is_diff ? 0.74f : 0.80f, a, sw, sh);
+                push_text(col_host, ry + 5.0f, 1.05f, hval, 0.95f, 0.96f, 0.90f, a, sw, sh);
+                push_text(col_cli,  ry + 5.0f, 1.05f, cval, 0.95f, 0.96f, 0.90f, a, sw, sh);
+                if (linked && hv && cv) {
+                    push_text(col_stat, ry + 5.0f, 1.02f, is_diff ? "DIFF" : "MATCH",
+                              is_diff ? 0.98f : 0.32f, is_diff ? 0.38f : 0.88f, is_diff ? 0.22f : 0.44f, a, sw, sh);
+                }
+            }
+        }
+
+        // 4. Bidirectional Sync & Rescan Row (36px)
+        float act_y = tbl_y + tbl_h + 8.0f;
+        bool can_adopt = linked && pb.sim_diff_count > 0 && !ls.is_tacgame();
+        const char* adopt_lbl = snap.is_host ? "ADOPT CLIENT'S SETTINGS" : "ADOPT HOST'S SETTINGS";
+        if (ui_button(cx, act_y, 260.0f, 34.0f, adopt_lbl, 1.15f,
+                      0.28f, 0.88f, 0.44f, can_adopt, !can_adopt, a, sw, sh)) {
+            ls.send_prebattle_action(proto::PB_ACT_ADOPT_PEER);
+            show_toast(snap.is_host
+                ? "ADOPTED CLIENT'S SIM SETTINGS (ORIGINAL BACKED UP)"
+                : "ADOPTED HOST'S SIM SETTINGS (ORIGINAL BACKED UP)");
+        }
+        bool can_restore = has_pb && pb.local_backup_active != 0 && !ls.is_tacgame();
+        if (ui_button(cx + 270.0f, act_y, 198.0f, 34.0f, "RESTORE MY ORIGINAL", 1.12f,
+                      0.94f, 0.76f, 0.28f, false, !can_restore, a, sw, sh)) {
+            ls.send_prebattle_action(proto::PB_ACT_RESTORE_BACKUP);
+            show_toast("RESTORED YOUR ORIGINAL USER_OPTS.CFGPACK");
+        }
+        if (ui_button(cx + 478.0f, act_y, cw - 478.0f, 34.0f, "RE-SCAN", 1.15f,
+                      0.28f, 0.84f, 0.94f, false, !snap.bridge_connected, a, sw, sh)) {
+            ls.send_prebattle_action(proto::PB_ACT_RESCAN);
+            show_toast("RE-SCANNED LOCAL MODS & GAMEPLAY OPTIONS");
+        }
+
+        // 5. Mutual Visual Agreement Row (40px)
+        float agr_y = act_y + 42.0f;
+        push_rect(cx, agr_y, cw, 40.0f, 0.08f, 0.10f, 0.09f, 0.92f * a, sw, sh);
+        push_border(cx, agr_y, cw, 40.0f, 1.0f, 0.30f, 0.36f, 0.28f, 0.80f * a, sw, sh);
+        bool local_ag = snap.is_host ? (pb.host_agreed != 0) : (pb.client_agreed != 0);
+        char ag_txt[128];
+        if (!linked) {
+            snprintf(ag_txt, sizeof(ag_txt), "WAITING FOR PARTNER TO CONNECT...");
+        } else if (all_green) {
+            snprintf(ag_txt, sizeof(ag_txt), "AUTO-PASS ACTIVE: ALL SETTINGS MATCH (NO MANUAL AGREE NEEDED)");
+        } else {
+            snprintf(ag_txt, sizeof(ag_txt), "MUTUAL AGREEMENT:  HOST [%s]   CLIENT [%s]",
+                     pb.host_agreed ? "AGREED" : "REVIEW", pb.client_agreed ? "AGREED" : "REVIEW");
+        }
+        push_text(cx + 12.0f, agr_y + 14.0f, 1.12f, ag_txt, 0.94f, 0.95f, 0.88f, a, sw, sh);
+        bool can_agree = linked && !all_green && !ls.is_tacgame();
+        if (ui_button(cx + cw - 172.0f, agr_y + 5.0f, 162.0f, 30.0f,
+                      local_ag ? "UNAGREE" : "AGREE TO DIFFS", 1.12f,
+                      0.94f, 0.76f, 0.28f, local_ag, !can_agree, a, sw, sh)) {
+            ls.send_prebattle_action(proto::PB_ACT_TOGGLE_AGREE);
+        }
+
+        // 6. Pending Host Battle Launch Bar (shown ONLY when Host clicked Start Battle while diffs existed!)
+        if (snap.is_host && engine::has_pending_host_battle_launch()) {
+            float ly = agr_y + 48.0f;
+            float lw = (cw - 12.0f) * 0.62f;
+            if (ui_button(cx, ly, lw, 38.0f, "START SYNCED BATTLE", 1.35f,
+                          0.28f, 0.90f, 0.42f, cleared, !cleared, a, sw, sh)) {
+                engine::launch_pending_host_battle(false);
+            }
+            if (ui_button(cx + lw + 12.0f, ly, cw - lw - 12.0f, 38.0f, "FORCE LAUNCH ANYWAY", 1.15f,
+                          0.92f, 0.32f, 0.24f, false, false, a, sw, sh)) {
+                engine::launch_pending_host_battle(true);
+            }
+        }
     } else {
         // --- TAB 2: MARKERS & HUD + HOTKEY GUIDE ---
         bool hud_on = g_visible.load();
@@ -1365,6 +1611,13 @@ void render_hud(IDXGISwapChain* sc) {
         show_toast("PARTNER DISCONNECTED -- RETURNED TO SINGLE-PLAYER", 12000);
     }
     s_prev_dropped = snap.peer_dropped_mid_battle;
+
+    // Auto-open PRE-BATTLE comparison modal when Host attempts to launch while settings/mods differ!
+    if (coop::LockstepManager::instance().consume_pending_prebattle_review()) {
+        set_menu_open(true, &snap);
+        g_menu_tab = 3;
+        show_toast("SETTINGS DIFFER -- REVIEW, ADOPT OR AGREE BEFORE BATTLE!", 9000);
+    }
 
     bool is_tac = coop::LockstepManager::instance().is_tacgame();
     bool has_plg = is_tac && plugin_host::has_plugins();
@@ -1504,10 +1757,16 @@ void render_hud(IDXGISwapChain* sc) {
                 push_text(px + 14.0f, py + 77.0f, 1.35f, line4, 1.0f, 0.94f, 0.94f, 1.0f, sw, sh);
             } else if (snap.mods_mismatch) {
                 push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, 0.48f, 0.28f, 0.06f, 0.96f, sw, sh);
-                push_text(px + 14.0f, py + 77.0f, 1.22f, "MOD/DLC MISMATCH -- MATCH MODS ON BOTH PCS!", 1.0f, 0.95f, 0.82f, 1.0f, sw, sh);
+                push_text(px + 14.0f, py + 77.0f, 1.18f,
+                          is_tac ? "USER MOD MISMATCH -- MATCH MODS ON BOTH PCS!"
+                                 : "USER MOD MISMATCH -- PRESS F6 TO REVIEW!",
+                          1.0f, 0.95f, 0.82f, 1.0f, sw, sh);
             } else if (snap.sim_opts_mismatch) {
                 push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, 0.48f, 0.28f, 0.06f, 0.96f, sw, sh);
-                push_text(px + 14.0f, py + 77.0f, 1.18f, "SIM OPTIONS DIFFER -- RELAUNCH BATTLE TO AUTO-SYNC!", 1.0f, 0.95f, 0.82f, 1.0f, sw, sh);
+                push_text(px + 14.0f, py + 77.0f, 1.18f,
+                          is_tac ? "SIM OPTIONS DIFFER -- SYNC IN F6 PRE-BATTLE TAB!"
+                                 : "SIM OPTIONS DIFFER -- PRESS F6 TO COMPARE & SYNC!",
+                          1.0f, 0.95f, 0.82f, 1.0f, sw, sh);
             } else if (show_deploy_bar) {
                 bool host_rdy   = snap.is_host ? snap.local_deploy_ready : snap.peer_deploy_ready;
                 bool client_rdy = snap.is_host ? snap.peer_deploy_ready  : snap.local_deploy_ready;

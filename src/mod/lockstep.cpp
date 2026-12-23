@@ -40,6 +40,31 @@ bool LockstepManager::has_synced_sim_opts(proto::SimOptsPayload& out_opts) const
     return true;
 }
 
+bool LockstepManager::get_prebattle_state(proto::PreBattleStatePayload& out) const {
+    std::lock_guard<std::mutex> lk(m_mtx);
+    if (!m_has_prebattle) return false;
+    out = m_prebattle;
+    return true;
+}
+
+bool LockstepManager::is_prebattle_cleared() const {
+    std::lock_guard<std::mutex> lk(m_mtx);
+    if (!m_hud.peer_connected || !m_has_prebattle || !m_prebattle.peer_received) return true;
+    if (m_prebattle.all_green != 0) return true;
+    return (m_prebattle.host_agreed != 0) && (m_prebattle.client_agreed != 0);
+}
+
+void LockstepManager::send_prebattle_action(proto::PreBattleActionKind action) {
+    if (!m_ipc.is_connected()) return;
+    proto::PreBattleActionPayload pkt{};
+    pkt.action = static_cast<uint8_t>(action);
+    m_ipc.send(proto::MsgType::PreBattleAction, &pkt, sizeof(pkt));
+}
+
+bool LockstepManager::consume_pending_prebattle_review() {
+    return m_pending_pb_review.exchange(false);
+}
+
 void LockstepManager::on_local_order_captured(const uint8_t* data, size_t len) {
     if (!data || len == 0) return;
     {
@@ -323,6 +348,26 @@ void LockstepManager::on_ipc_message(proto::MsgType type, const uint8_t* data, s
             m_has_synced_sim_opts = true;
         }
         LOG_INFO("Received synced Host sim options (valid_mask=0x%03X)", opts.valid_mask);
+        break;
+    }
+    case proto::MsgType::PreBattleState: {
+        if (len < sizeof(proto::PreBattleStatePayload)) break;
+        proto::PreBattleStatePayload pb{};
+        memcpy(&pb, data, sizeof(pb));
+        bool trigger_popup = false;
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            m_prebattle = pb;
+            m_has_prebattle = true;
+            bool now_rev = (pb.review_requested != 0);
+            if (now_rev && !m_prev_pb_review_flag) {
+                trigger_popup = true;
+            }
+            m_prev_pb_review_flag = now_rev;
+        }
+        if (trigger_popup) {
+            m_pending_pb_review.store(true);
+        }
         break;
     }
     case proto::MsgType::BattleSeedSync: {

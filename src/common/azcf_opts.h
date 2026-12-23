@@ -1,7 +1,11 @@
 #pragma once
 #include "protocol.h"
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <string>
+#include <vector>
+#include <algorithm>
 
 namespace gtmf::azcf {
 
@@ -173,6 +177,115 @@ inline int patch_sim_opts_in_buffer(uint8_t* data, size_t sz, const proto::SimOp
     if (out_missing) *out_missing = missing;
     if (out_changed_mask) *out_changed_mask = changed_mask;
     return patched;
+}
+
+inline void format_sim_opt_value(size_t idx, uint32_t raw_val, char* buf, size_t buf_sz) {
+    if (!buf || buf_sz == 0) return;
+    if (idx >= proto::SIM_OPT_COUNT) {
+        snprintf(buf, buf_sz, "%u", raw_val);
+        return;
+    }
+    char t = proto::kSimOptTypes[idx];
+    if (t == 'b') {
+        snprintf(buf, buf_sz, "%s", raw_val != 0 ? "ON" : "OFF");
+    } else if (t == 'f') {
+        float fv = 0.0f;
+        memcpy(&fv, &raw_val, 4);
+        snprintf(buf, buf_sz, "%.2f", fv);
+    } else {
+        snprintf(buf, buf_sz, "%u", raw_val);
+    }
+}
+
+// Parse active user addons (priority >= 5) from data/paths.cfgpack (block "i_objman:objman", type=2, fmt="su").
+// Ignores official DLCs (priority == 4) and base game layers (priority <= 3) so players with different DLC
+// libraries never trigger false MOD MISMATCH warnings, while missing/reordered user mods are caught by name!
+inline bool read_user_addons_from_paths(const uint8_t* data, size_t sz,
+                                        std::string& out_summary, uint32_t& out_crc) {
+    out_summary = "VANILLA";
+    out_crc = proto::crc32_compute("VANILLA", 7);
+    if (!data || sz < 0x40 || sz > 4u * 1024u * 1024u) return false;
+    if (memcmp(data, "AZCF", 4) != 0) return false;
+
+    uint32_t nblocks = 0, blk_off = 0;
+    memcpy(&nblocks, data + 0x04, 4);
+    memcpy(&blk_off, data + 0x08, 4);
+    if (nblocks == 0 || nblocks > 4096u) return false;
+    if (static_cast<uint64_t>(blk_off) + static_cast<uint64_t>(nblocks) * 0x80u > sz) return false;
+
+    struct AddonRow {
+        std::string name;
+        uint32_t    priority;
+        uint32_t    order;
+    };
+    std::vector<AddonRow> addons;
+
+    for (uint32_t bi = 0; bi < nblocks; ++bi) {
+        size_t bo = static_cast<size_t>(blk_off) + static_cast<size_t>(bi) * 0x80u;
+        char bname[33];
+        memcpy(bname, data + bo, 32);
+        bname[32] = '\0';
+        if (strcmp(bname, "i_objman:objman") != 0) continue;
+
+        uint32_t btype = 0, ncols = 0, nrows = 0, rec_off = 0;
+        memcpy(&btype,   data + bo + 0x20, 4);
+        memcpy(&ncols,   data + bo + 0x24, 4);
+        memcpy(&nrows,   data + bo + 0x28, 4);
+        memcpy(&rec_off, data + bo + 0x30, 4);
+        if (btype != 2u || ncols < 2u || nrows == 0 || nrows > 4096u) break;
+
+        size_t row_bytes = static_cast<size_t>(ncols) * 32u;
+        if (static_cast<uint64_t>(rec_off) + static_cast<uint64_t>(nrows) * row_bytes > sz) break;
+
+        for (uint32_t r = 0; r < nrows; ++r) {
+            size_t ro = static_cast<size_t>(rec_off) + static_cast<size_t>(r) * row_bytes;
+            uint32_t c0_type = 0, c1_type = 0;
+            memcpy(&c0_type, data + ro + 16, 4);
+            memcpy(&c1_type, data + ro + 32 + 16, 4);
+            if (c0_type != 2u || (c1_type != 4u && c1_type != 3u)) continue;
+
+            uint32_t slen = 0, soff = 0, prio = 0;
+            memcpy(&slen, data + ro + 0, 4);
+            memcpy(&soff, data + ro + 4, 4);
+            memcpy(&prio, data + ro + 32 + 0, 4);
+            if (prio < 5u || slen == 0 || slen > 512u) continue;
+            if (static_cast<uint64_t>(soff) + slen > sz) continue;
+
+            std::string raw(reinterpret_cast<const char*>(data + soff), slen);
+            while (!raw.empty() && raw.back() == '\0') raw.pop_back();
+            std::string low = raw;
+            for (char& ch : low) {
+                if (ch == '/') ch = '\\';
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            }
+            const char* pfx = "data\\addons\\";
+            if (low.rfind(pfx, 0) == 0) {
+                low = low.substr(strlen(pfx));
+            }
+            if (!low.empty()) {
+                addons.push_back({low, prio, r});
+            }
+        }
+        break;
+    }
+
+    if (addons.empty()) {
+        return true;
+    }
+
+    std::sort(addons.begin(), addons.end(), [](const AddonRow& a, const AddonRow& b) {
+        if (a.priority != b.priority) return a.priority > b.priority;
+        return a.order < b.order;
+    });
+
+    std::string joined;
+    for (size_t i = 0; i < addons.size(); ++i) {
+        if (i > 0) joined += ", ";
+        joined += addons[i].name;
+    }
+    out_summary = joined;
+    out_crc = proto::crc32_compute(joined.data(), joined.size());
+    return true;
 }
 
 } // namespace gtmf::azcf

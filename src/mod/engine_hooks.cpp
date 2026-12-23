@@ -957,6 +957,10 @@ using CreateProcessA_t = BOOL(WINAPI*)(LPCSTR, LPSTR, LPSECURITY_ATTRIBUTES, LPS
                                        BOOL, DWORD, LPVOID, LPCSTR, LPSTARTUPINFOA, LPPROCESS_INFORMATION);
 CreateProcessA_t g_orig_CreateProcessA = nullptr;
 std::string g_last_tac_cmdline;
+std::mutex  g_pending_launch_mtx;
+std::string g_pending_tac_app;
+std::string g_pending_tac_cmd;
+bool        g_has_pending_tac_launch = false;
 
 // IAT hook for base_main!GetForegroundWindow & GetFocus (keeps sim & rendering alive when unfocused in Co-op!)
 using GetForegroundWindow_t = HWND(WINAPI*)();
@@ -2671,11 +2675,30 @@ BOOL WINAPI Detour_ShellCreateProcessA(
     g_last_tac_cmdline = cmd;
 
     // ONLY when Host opgame is spawning tacgame (never when tacgame returns to opgame!),
-    // stream tacgame_image.cfgpack to Client BEFORE launching!
+    // enforce Pre-Battle agreement gate (auto-pass when 100% green; require visual review on diff!)
+    // and stream tacgame_image.cfgpack to Client BEFORE launching!
     if (cmd_lower.find("tacgame") != std::string::npos) {
-        auto snap = coop::LockstepManager::instance().get_hud_snapshot();
+        auto& ls = coop::LockstepManager::instance();
+        auto snap = ls.get_hud_snapshot();
         if (snap.bridge_connected && snap.peer_connected && snap.is_host) {
-            coop::LockstepManager::instance().on_host_launching_tacgame(
+            if (!ls.is_prebattle_cleared()) {
+                {
+                    std::lock_guard<std::mutex> lk(g_pending_launch_mtx);
+                    g_pending_tac_app = lpApplicationName ? lpApplicationName : "";
+                    g_pending_tac_cmd = cmd;
+                    g_has_pending_tac_launch = true;
+                }
+                LOG_WARN("Pre-Battle gate held Host tacgame launch (settings/mods differ & not mutually agreed) -> opening review UI on both PCs!");
+                ls.send_prebattle_action(proto::PB_ACT_REQUEST_REVIEW);
+                SetLastError(ERROR_CANCELLED);
+                return FALSE;
+            }
+            {
+                std::lock_guard<std::mutex> lk(g_pending_launch_mtx);
+                g_has_pending_tac_launch = false;
+            }
+            ls.send_prebattle_action(proto::PB_ACT_CLEAR_REVIEW);
+            ls.on_host_launching_tacgame(
                 "data\\common\\shared\\config\\tacgame_image.cfgpack", 0);
         }
     }
@@ -3077,6 +3100,52 @@ bool get_diegetic_scene(DiegeticScene& out) {
 
 bool is_battle_phase_started() {
     return g_battle_phase_started.load();
+}
+
+bool has_pending_host_battle_launch() {
+    std::lock_guard<std::mutex> lk(g_pending_launch_mtx);
+    return g_has_pending_tac_launch;
+}
+
+bool launch_pending_host_battle(bool force_bypass) {
+    auto& ls = coop::LockstepManager::instance();
+    if (!force_bypass && !ls.is_prebattle_cleared()) {
+        return false;
+    }
+    std::string app, cmd;
+    {
+        std::lock_guard<std::mutex> lk(g_pending_launch_mtx);
+        if (!g_has_pending_tac_launch || g_pending_tac_cmd.empty()) return false;
+        app = g_pending_tac_app;
+        cmd = g_pending_tac_cmd;
+        g_has_pending_tac_launch = false;
+    }
+    LOG_INFO("Host resuming gated tacgame launch (force=%d): %s", force_bypass ? 1 : 0, cmd.c_str());
+    ls.send_prebattle_action(proto::PB_ACT_CLEAR_REVIEW);
+    ls.on_host_launching_tacgame("data\\common\\shared\\config\\tacgame_image.cfgpack", 0);
+
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<char> cmd_buf(cmd.begin(), cmd.end());
+    cmd_buf.push_back('\0');
+    BOOL ok = g_orig_CreateProcessA
+        ? g_orig_CreateProcessA(app.empty() ? nullptr : app.c_str(), cmd_buf.data(),
+                                nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)
+        : ::CreateProcessA(app.empty() ? nullptr : app.c_str(), cmd_buf.data(),
+                           nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
+    if (ok) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        // Cleanly close Host opgame so newly spawned tacgame takes over the pipe cleanly!
+        ls.shutdown();
+        HWND h = g_game_hwnd.load();
+        if (h && IsWindow(h)) PostMessageA(h, WM_CLOSE, 0, 0);
+        Sleep(200);
+        ExitProcess(0);
+    }
+    LOG_ERROR("Host resumed CreateProcessA failed (err=%lu)", GetLastError());
+    return false;
 }
 
 void poll_background_actions() {

@@ -6,7 +6,7 @@
 namespace gtmf::proto {
 
 constexpr uint32_t MAGIC = 0x47544D50; // "GTMP"
-constexpr uint16_t PROTOCOL_VERSION = 4;
+constexpr uint16_t PROTOCOL_VERSION = 5;
 constexpr uint16_t DEFAULT_PORT = 27055;
 
 // Lockstep defaults: 50 ms sim step (20 Hz), 4-turn input delay (200 ms, WAN-ready)
@@ -50,6 +50,11 @@ enum class MsgType : uint16_t {
     PlatoonClaim        = 44,  // soft platoon assignment tag (0=shared, 1=host, 2=client)
     PeerOrderFlash      = 45,  // brief highlight on units just ordered by peer
     ShutdownBridge      = 46,  // mod -> bridge: cleanly stop co-op session from in-game menu
+
+    // Pre-Battle Settings Comparison, Bidirectional Sync & Mutual Agreement (Protocol v5)
+    PreBattleSync       = 50,  // peer <-> peer: PreBattlePeerInfo (version, user mods, 18 sim opts, agreed)
+    PreBattleState      = 51,  // bridge -> mod: full side-by-side Host vs Client PreBattleStatePayload
+    PreBattleAction     = 52,  // mod -> bridge (and peer <-> peer): PreBattleActionPayload
 };
 
 #pragma pack(push, 1)
@@ -63,7 +68,7 @@ struct PacketHeader {
 constexpr size_t HELLO_PAYLOAD_V1_SIZE = 36;
 constexpr size_t HELLO_PAYLOAD_V2_SIZE = 52;
 
-constexpr size_t SIM_OPT_COUNT = 10;
+constexpr size_t SIM_OPT_COUNT = 18;
 inline constexpr const char* kSimOptNames[SIM_OPT_COUNT] = {
     "ai_level",
     "ai_full_info",
@@ -75,6 +80,14 @@ inline constexpr const char* kSimOptNames[SIM_OPT_COUNT] = {
     "pop_turret",
     "chas_qual",
     "blood",
+    "ext_horizont",
+    "long_dust",
+    "land_det",
+    "flora_trim",
+    "grass_trim",
+    "ext_parts",
+    "trim_parts",
+    "adv_snd_phys",
 };
 inline constexpr const char* kSimOptBlocks[SIM_OPT_COUNT] = {
     "i_aicolonel:aicolonel",
@@ -87,6 +100,38 @@ inline constexpr const char* kSimOptBlocks[SIM_OPT_COUNT] = {
     "i_env:env",
     "i_pileff:pileff",
     "i_sre_resolver:sre_resolver",
+    "i_env:env",
+    "i_env:env",
+    "i_orender:orender",
+    "i_plantman:plantman",
+    "i_grasseff:grasseff",
+    "i_partsys:partsys",
+    "i_partsys:partsys",
+    "i_shellphys:shellphys",
+};
+inline constexpr char kSimOptTypes[SIM_OPT_COUNT] = {
+    'u', 'u', 'u', 'b', 'b', 'u', 'u', 'b', 'u', 'b',
+    'u', 'b', 'u', 'f', 'f', 'b', 'u', 'b',
+};
+inline constexpr const char* kSimOptLabels[SIM_OPT_COUNT] = {
+    "AI LEVEL",
+    "AI FULL INFO",
+    "AI AMBUSH",
+    "FAR PHYSICS 50%",
+    "ADVANCED ORDERS",
+    "COMMAND SPEED",
+    "FIRE WAVE",
+    "POP-OFF TURRETS",
+    "TRACK QUALITY",
+    "BLOOD & GORE",
+    "HORIZON RANGE",
+    "LONG DUST",
+    "TERRAIN DETAIL",
+    "FLORA TRIM",
+    "GRASS TRIM",
+    "EXTRA PARTICLES",
+    "TRIM PARTICLES",
+    "ADV SOUND PHYS",
 };
 
 constexpr uint32_t HELLO_FLAG_SESSION_ABORTED = 1u << 0;
@@ -201,6 +246,48 @@ struct PeerOrderFlashPayload {
     uint8_t  count;             // 0..MAX_SYNC_HANDLES
     uint16_t reserved;
     uint32_t handles[MAX_SYNC_HANDLES];
+};
+
+enum PreBattleActionKind : uint8_t {
+    PB_ACT_RESCAN         = 1,  // Re-read local user_opts.cfgpack & paths.cfgpack
+    PB_ACT_ADOPT_PEER     = 2,  // Backup local user_opts.cfgpack and adopt peer's 18 sim opts (both directions!)
+    PB_ACT_RESTORE_BACKUP = 3,  // Restore local user_opts.cfgpack from .coop_backup
+    PB_ACT_TOGGLE_AGREE   = 4,  // Toggle local mutual agreement flag
+    PB_ACT_REQUEST_REVIEW = 5,  // Open PRE-BATTLE comparison tab on both Host and Client
+    PB_ACT_CLEAR_REVIEW   = 6,  // Clear review_requested banner
+};
+
+struct PreBattlePeerInfo {
+    uint16_t       version;
+    uint8_t        role;            // 0 = Host, 1 = Client
+    uint8_t        agreed;          // 0 or 1
+    uint32_t       mods_crc32;      // CRC32 of ordered user addons (priority >= 5; ignores DLCs)
+    SimOptsPayload sim_opts;
+    char           mods_summary[256];
+};
+
+struct PreBattleStatePayload {
+    uint8_t        peer_received;       // 1 once peer PreBattlePeerInfo arrived
+    uint8_t        host_agreed;
+    uint8_t        client_agreed;
+    uint8_t        review_requested;    // 1 when Host tried launching with diffs -> auto-open PRE-BATTLE tab
+    uint8_t        local_backup_active; // 1 if local .coop_backup is active and will auto-restore after battle
+    uint8_t        all_green;           // 1 if version + user mods + all 18 sim opts match identically
+    uint8_t        sim_diff_count;      // 0..SIM_OPT_COUNT
+    uint8_t        reserved;
+    uint16_t       host_version;
+    uint16_t       client_version;
+    uint32_t       host_mods_crc;
+    uint32_t       client_mods_crc;
+    SimOptsPayload host_opts;
+    SimOptsPayload client_opts;
+    char           host_mods_summary[256];
+    char           client_mods_summary[256];
+};
+
+struct PreBattleActionPayload {
+    uint8_t action;     // PreBattleActionKind
+    uint8_t reserved[3];
 };
 #pragma pack(pop)
 

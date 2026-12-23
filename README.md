@@ -10,7 +10,7 @@ Zero vanilla game files are permanently modified. Single-Player works completely
 
 ## Install (Ready-to-Play Release)
 
-1. Download **`gtmf-coop-v0.1.7.zip`** from the [Releases](../../releases) page.
+1. Download **`gtmf-coop-v0.1.8.zip`** from the [Releases](../../releases) page.
 2. Extract its contents directly into your **`Graviteam Tactics Mius-Front`** game folder (the folder containing `starter_x64.exe`).
 3. Click **Play** in Steam as normal!
 
@@ -44,7 +44,7 @@ No batch scripts required — launch straight from Steam!
 
 | Key | Action |
 |---|---|
-| **`F6`** | Open / Close the **In-Game Co-op Control Menu** (`SESSION`, `BATTLE`, `MARKERS & HUD`). |
+| **`F6`** | Open / Close the **In-Game Co-op Control Menu** (`SESSION`, `PRE-BATTLE`, `BATTLE`, `MARKERS & HUD`). |
 | **`F8`** | Toggle **Deploy Ready** during deployment (or click native Start Battle / menu button). Battle starts synchronously once both players are ready. |
 | **`F9`** | Show / Hide the Co-op HUD overlay (hidden automatically in offline Single-Player). |
 | **`F10`** | Toggle **Co-op Pause** (native game Pause / `Enter` / `F11` also syncs automatically). |

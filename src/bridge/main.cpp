@@ -81,11 +81,211 @@ public:
     std::atomic<uint8_t>  warn_flags{0};
     std::atomic<uint64_t> last_peer_rx_ms{0};
     uint32_t local_paths_crc = 0;
+    std::string local_mods_summary = "VANILLA";
     std::string local_user_opts_path;
     std::string client_patched_opts_path;
     SimOptsPayload local_sim_opts{};
     SimOptsPayload host_sim_opts{};
     bool           has_host_sim_opts = false;
+
+    // Pre-Battle Settings Comparison, Bidirectional Sync & Agreement state (Protocol v5)
+    bool              peer_prebattle_received = false;
+    PreBattlePeerInfo peer_prebattle{};
+    bool              local_pb_agreed = false;
+    bool              pb_review_requested = false;
+    bool              was_in_tac_for_restore = false;
+
+    static std::string get_backup_path(const std::string& opts_path) {
+        return opts_path + ".coop_backup";
+    }
+
+    static bool file_exists(const std::string& path) {
+        return !path.empty() && GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+    }
+
+    static void read_mods_from_paths_cfgpack(const char* path, std::string& out_summary, uint32_t& out_crc) {
+        out_summary = "VANILLA";
+        out_crc = crc32_compute("VANILLA", 7);
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (!f) return;
+        auto sz = static_cast<size_t>(f.tellg());
+        if (sz < 0x40 || sz > 4 * 1024 * 1024) return;
+        f.seekg(0);
+        std::vector<uint8_t> buf(sz);
+        f.read(reinterpret_cast<char*>(buf.data()), sz);
+        gtmf::azcf::read_user_addons_from_paths(buf.data(), buf.size(), out_summary, out_crc);
+    }
+
+    bool restore_user_opts_backup_if_present(const char* reason) {
+        if (local_user_opts_path.empty()) return false;
+        std::string bak = get_backup_path(local_user_opts_path);
+        if (!file_exists(bak)) return false;
+        if (MoveFileExA(bak.c_str(), local_user_opts_path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            LOG_INFO("Restored original '%s' from Co-op backup (%s)",
+                     local_user_opts_path.c_str(), reason ? reason : "auto");
+            printf("[PRE-BATTLE] Restored original user_opts.cfgpack (%s)\n", reason ? reason : "auto");
+            return true;
+        }
+        LOG_WARN("Failed to restore '%s' from '%s' (err=%lu)",
+                 local_user_opts_path.c_str(), bak.c_str(), GetLastError());
+        return false;
+    }
+
+    void refresh_local_prebattle_locked() {
+        read_mods_from_paths_cfgpack("data\\paths.cfgpack", local_mods_summary, local_paths_crc);
+        local_user_opts_path = resolve_user_opts_path();
+        local_sim_opts = read_sim_opts_from_cfgpack(local_user_opts_path);
+        if (is_host) {
+            host_sim_opts = local_sim_opts;
+            has_host_sim_opts = (local_sim_opts.valid_mask != 0);
+        }
+    }
+
+    PreBattlePeerInfo make_local_prebattle_info_locked() const {
+        PreBattlePeerInfo info{};
+        info.version = PROTOCOL_VERSION;
+        info.role = is_host ? 0 : 1;
+        info.agreed = local_pb_agreed ? 1 : 0;
+        info.mods_crc32 = local_paths_crc;
+        info.sim_opts = local_sim_opts;
+        strncpy_s(info.mods_summary, local_mods_summary.c_str(), _TRUNCATE);
+        return info;
+    }
+
+    PreBattleStatePayload build_prebattle_state_locked() const {
+        PreBattleStatePayload st{};
+        st.peer_received = peer_prebattle_received ? 1 : 0;
+        st.review_requested = pb_review_requested ? 1 : 0;
+        st.local_backup_active = file_exists(get_backup_path(local_user_opts_path)) ? 1 : 0;
+
+        if (is_host) {
+            st.host_version = PROTOCOL_VERSION;
+            st.host_mods_crc = local_paths_crc;
+            st.host_opts = local_sim_opts;
+            st.host_agreed = local_pb_agreed ? 1 : 0;
+            strncpy_s(st.host_mods_summary, local_mods_summary.c_str(), _TRUNCATE);
+
+            if (peer_prebattle_received) {
+                st.client_version = peer_prebattle.version;
+                st.client_mods_crc = peer_prebattle.mods_crc32;
+                st.client_opts = peer_prebattle.sim_opts;
+                st.client_agreed = peer_prebattle.agreed ? 1 : 0;
+                strncpy_s(st.client_mods_summary, peer_prebattle.mods_summary, _TRUNCATE);
+            }
+        } else {
+            st.client_version = PROTOCOL_VERSION;
+            st.client_mods_crc = local_paths_crc;
+            st.client_opts = local_sim_opts;
+            st.client_agreed = local_pb_agreed ? 1 : 0;
+            strncpy_s(st.client_mods_summary, local_mods_summary.c_str(), _TRUNCATE);
+
+            if (peer_prebattle_received) {
+                st.host_version = peer_prebattle.version;
+                st.host_mods_crc = peer_prebattle.mods_crc32;
+                st.host_opts = peer_prebattle.sim_opts;
+                st.host_agreed = peer_prebattle.agreed ? 1 : 0;
+                strncpy_s(st.host_mods_summary, peer_prebattle.mods_summary, _TRUNCATE);
+            }
+        }
+
+        uint8_t diffs = 0;
+        if (peer_prebattle_received) {
+            for (size_t k = 0; k < SIM_OPT_COUNT; ++k) {
+                bool hv = (st.host_opts.valid_mask & (1u << k)) != 0;
+                bool cv = (st.client_opts.valid_mask & (1u << k)) != 0;
+                if (hv && cv && st.host_opts.values[k] != st.client_opts.values[k]) {
+                    diffs++;
+                }
+            }
+            bool ver_ok  = (st.host_version == st.client_version);
+            bool mods_ok = (st.host_mods_crc == st.client_mods_crc);
+            st.sim_diff_count = diffs;
+            st.all_green = (ver_ok && mods_ok && diffs == 0) ? 1 : 0;
+        }
+        return st;
+    }
+
+    void update_warn_flags_from_prebattle_locked() {
+        uint8_t wf = 0;
+        if (peer_prebattle_received) {
+            auto st = build_prebattle_state_locked();
+            if (st.host_version != st.client_version) wf |= WARN_VERSION_MISMATCH;
+            if (st.host_mods_crc != st.client_mods_crc) wf |= WARN_MODS_MISMATCH;
+            if (st.sim_diff_count > 0) wf |= WARN_SIM_OPTS_MISMATCH;
+        }
+        if (battle_session_aborted) {
+            wf |= WARN_PEER_DROPPED_MID_BATTLE;
+        }
+        warn_flags.store(wf);
+    }
+
+    void push_prebattle_state_locked() {
+        auto st = build_prebattle_state_locked();
+        NetMsg m{MsgType::PreBattleState, std::vector<uint8_t>(sizeof(st)), {}};
+        memcpy(m.payload.data(), &st, sizeof(st));
+        pipe_outbox.push_back(std::move(m));
+    }
+
+    void send_prebattle_sync_to_peer_locked() {
+        if (!peer_connected.load()) return;
+        auto info = make_local_prebattle_info_locked();
+        NetMsg m{MsgType::PreBattleSync, std::vector<uint8_t>(sizeof(info)), {}};
+        memcpy(m.payload.data(), &info, sizeof(info));
+        queue_peer_locked(std::move(m));
+    }
+
+    bool adopt_peer_sim_opts_locked() {
+        if (!peer_prebattle_received || peer_prebattle.sim_opts.valid_mask == 0) return false;
+        const SimOptsPayload& target = peer_prebattle.sim_opts;
+        // Count real differences first (also cleanly skips file writes in 1-PC shared-folder mode!)
+        int diff_cnt = 0;
+        for (size_t k = 0; k < SIM_OPT_COUNT; ++k) {
+            bool lv = (local_sim_opts.valid_mask & (1u << k)) != 0;
+            bool tv = (target.valid_mask & (1u << k)) != 0;
+            if (lv && tv && local_sim_opts.values[k] != target.values[k]) diff_cnt++;
+        }
+        if (diff_cnt == 0) {
+            local_pb_agreed = true;
+            LOG_INFO("Pre-Battle adopt skipped: local user_opts already matches peer (0 diffs)");
+            return true;
+        }
+        std::string bak = get_backup_path(local_user_opts_path);
+        if (!file_exists(bak)) {
+            if (!CopyFileA(local_user_opts_path.c_str(), bak.c_str(), TRUE)) {
+                LOG_WARN("Pre-Battle backup failed ('%s' -> '%s', err=%lu) -> aborting adopt to protect user settings",
+                         local_user_opts_path.c_str(), bak.c_str(), GetLastError());
+                return false;
+            }
+            LOG_INFO("Backed up original user_opts to '%s'", bak.c_str());
+        }
+        int patched = 0, missing = 0;
+        if (!write_patched_user_opts(local_user_opts_path, local_user_opts_path, target, patched, missing)) {
+            LOG_WARN("Pre-Battle adopt patch failed for '%s'", local_user_opts_path.c_str());
+            return false;
+        }
+        local_sim_opts = read_sim_opts_from_cfgpack(local_user_opts_path);
+        if (!is_host) {
+            host_sim_opts = target;
+            has_host_sim_opts = true;
+            // Also keep the sidecar override file updated as a secondary safety belt
+            char dst_path[128];
+            snprintf(dst_path, sizeof(dst_path), "gtmf_coop\\coop_user_opts_slot%d.cfgpack", slot);
+            int p2 = 0, m2 = 0;
+            if (write_patched_user_opts(local_user_opts_path, dst_path, target, p2, m2)) {
+                client_patched_opts_path = dst_path;
+            }
+        } else {
+            host_sim_opts = local_sim_opts;
+            has_host_sim_opts = true;
+        }
+        local_pb_agreed = true;
+        pb_review_requested = false;
+        LOG_INFO("Pre-Battle adopted peer's sim opts into '%s' (patched=%d, missing=%d) -> backup active",
+                 local_user_opts_path.c_str(), patched, missing);
+        printf("[PRE-BATTLE] Adopted %s's gameplay settings (%d changed; original backed up & auto-restores after battle)\n",
+               is_host ? "Client" : "Host", patched);
+        return true;
+    }
 
     static std::string resolve_user_opts_path() {
         std::string profile_id = "cloud";
@@ -138,6 +338,7 @@ public:
         f.seekg(0);
         std::vector<uint8_t> buf(sz);
         f.read(reinterpret_cast<char*>(buf.data()), sz);
+        f.close();
         if (memcmp(buf.data(), "AZCF", 4) != 0) return false;
 
         int found = 0;
@@ -257,6 +458,10 @@ public:
         if (!running.exchange(false)) return;
         LOG_INFO("Bridge shutting down: %s", reason ? reason : "requested");
         printf("[BRIDGE] Shutting down (%s)...\n", reason ? reason : "requested");
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            restore_user_opts_backup_if_present("bridge shutdown");
+        }
         SOCKET ls = INVALID_SOCKET;
         SOCKET ps = INVALID_SOCKET;
         {
@@ -663,16 +868,22 @@ public:
         case MsgType::ProcessAttached: {
             if (len < sizeof(ProcessAttachedPayload)) break;
             const auto* p = reinterpret_cast<const ProcessAttachedPayload*>(data);
-            local_in_tac.store(p->is_tacgame != 0);
+            bool now_tac = (p->is_tacgame != 0);
+            local_in_tac.store(now_tac);
             local_battle_loaded.store(false);
-            printf("[MOD] Attached PID=%u mode=%s\n", p->pid, p->is_tacgame ? "TACGAME" : "OPGAME");
+            printf("[MOD] Attached PID=%u mode=%s\n", p->pid, now_tac ? "TACGAME" : "OPGAME");
             queue_peer(MsgType::ProcessAttached, data, len);
             {
                 std::lock_guard<std::mutex> lk(mtx);
+                if (was_in_tac_for_restore && !now_tac) {
+                    restore_user_opts_backup_if_present("battle finished -> returned to menu");
+                }
+                was_in_tac_for_restore = now_tac;
+                refresh_local_prebattle_locked();
                 battle_session_aborted = false;
-                warn_flags.store(static_cast<uint8_t>(warn_flags.load() & ~WARN_PEER_DROPPED_MID_BATTLE));
+                update_warn_flags_from_prebattle_locked();
                 reset_lockstep_session_locked();
-                if (!is_host && p->is_tacgame) {
+                if (!is_host && now_tac) {
                     if (synced_battle_seed != 0) {
                         NetMsg sm{MsgType::BattleSeedSync, std::vector<uint8_t>(4)};
                         memcpy(sm.payload.data(), &synced_battle_seed, 4);
@@ -684,6 +895,8 @@ public:
                         pipe_outbox.push_back(std::move(om));
                     }
                 }
+                send_prebattle_sync_to_peer_locked();
+                push_prebattle_state_locked();
             }
             push_status_to_mod();
             break;
@@ -796,6 +1009,70 @@ public:
         case MsgType::PeerOrderFlash: {
             // Forward handoff & out-of-band diegetic marker packets directly to remote peer
             queue_peer(type, data, len);
+            break;
+        }
+        case MsgType::PreBattleAction: {
+            if (len < sizeof(PreBattleActionPayload)) break;
+            const auto* act = reinterpret_cast<const PreBattleActionPayload*>(data);
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                switch (act->action) {
+                case PB_ACT_RESCAN: {
+                    SimOptsPayload prev_opts = local_sim_opts;
+                    uint32_t prev_mods = local_paths_crc;
+                    refresh_local_prebattle_locked();
+                    if (memcmp(&prev_opts, &local_sim_opts, sizeof(prev_opts)) != 0 || prev_mods != local_paths_crc) {
+                        local_pb_agreed = false;
+                        peer_prebattle.agreed = 0;
+                    }
+                    LOG_INFO("Pre-Battle RESCAN: mods='%s' (0x%08X) opts=[%s]",
+                             local_mods_summary.c_str(), local_paths_crc, format_sim_opts(local_sim_opts).c_str());
+                    send_prebattle_sync_to_peer_locked();
+                    update_warn_flags_from_prebattle_locked();
+                    push_prebattle_state_locked();
+                    break;
+                }
+                case PB_ACT_ADOPT_PEER: {
+                    if (adopt_peer_sim_opts_locked()) {
+                        send_prebattle_sync_to_peer_locked();
+                        update_warn_flags_from_prebattle_locked();
+                        push_prebattle_state_locked();
+                    }
+                    break;
+                }
+                case PB_ACT_RESTORE_BACKUP: {
+                    if (restore_user_opts_backup_if_present("user requested restore")) {
+                        refresh_local_prebattle_locked();
+                        local_pb_agreed = false;
+                        peer_prebattle.agreed = 0;
+                        send_prebattle_sync_to_peer_locked();
+                        update_warn_flags_from_prebattle_locked();
+                        push_prebattle_state_locked();
+                    }
+                    break;
+                }
+                case PB_ACT_TOGGLE_AGREE: {
+                    local_pb_agreed = !local_pb_agreed;
+                    LOG_INFO("Pre-Battle local agreed toggled -> %d", local_pb_agreed ? 1 : 0);
+                    send_prebattle_sync_to_peer_locked();
+                    push_prebattle_state_locked();
+                    break;
+                }
+                case PB_ACT_REQUEST_REVIEW: {
+                    pb_review_requested = true;
+                    queue_peer_locked({MsgType::PreBattleAction, std::vector<uint8_t>(data, data + len), {}});
+                    push_prebattle_state_locked();
+                    break;
+                }
+                case PB_ACT_CLEAR_REVIEW: {
+                    pb_review_requested = false;
+                    push_prebattle_state_locked();
+                    break;
+                }
+                default: break;
+                }
+            }
+            push_status_to_mod();
             break;
         }
         case MsgType::ShutdownBridge: {
@@ -912,6 +1189,54 @@ public:
                 }
             }
             push_status_to_mod();
+            break;
+        }
+        case MsgType::PreBattleSync: {
+            if (len < sizeof(PreBattlePeerInfo)) break;
+            PreBattlePeerInfo incoming{};
+            memcpy(&incoming, data, sizeof(incoming));
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                bool settings_changed = !peer_prebattle_received ||
+                    peer_prebattle.version != incoming.version ||
+                    peer_prebattle.mods_crc32 != incoming.mods_crc32 ||
+                    memcmp(&peer_prebattle.sim_opts, &incoming.sim_opts, sizeof(SimOptsPayload)) != 0;
+                peer_prebattle = incoming;
+                peer_prebattle_received = true;
+                if (settings_changed) {
+                    // Any settings change on peer invalidates stale local agreement until reviewed!
+                    local_pb_agreed = false;
+                }
+                if (!is_host && incoming.role == 0 && incoming.sim_opts.valid_mask != 0) {
+                    host_sim_opts = incoming.sim_opts;
+                    has_host_sim_opts = true;
+                    if (local_pipe_connected.load()) {
+                        NetMsg om{MsgType::SimOptsSync, std::vector<uint8_t>(sizeof(SimOptsPayload))};
+                        memcpy(om.payload.data(), &host_sim_opts, sizeof(SimOptsPayload));
+                        pipe_outbox.push_back(std::move(om));
+                    }
+                }
+                auto st = build_prebattle_state_locked();
+                if (st.all_green) {
+                    pb_review_requested = false;
+                }
+                update_warn_flags_from_prebattle_locked();
+                LOG_INFO("Received PreBattleSync from peer (ver=%u, mods='%s', diffs=%u, green=%u, peer_agreed=%u)",
+                         incoming.version, incoming.mods_summary, st.sim_diff_count, st.all_green, incoming.agreed);
+                push_prebattle_state_locked();
+            }
+            push_status_to_mod();
+            break;
+        }
+        case MsgType::PreBattleAction: {
+            if (len < sizeof(PreBattleActionPayload)) break;
+            const auto* act = reinterpret_cast<const PreBattleActionPayload*>(data);
+            if (act->action == PB_ACT_REQUEST_REVIEW) {
+                std::lock_guard<std::mutex> lk(mtx);
+                pb_review_requested = true;
+                LOG_INFO("Peer requested Pre-Battle settings review -> opening comparison UI");
+                push_prebattle_state_locked();
+            }
             break;
         }
         case MsgType::Ping: {
@@ -1129,11 +1454,19 @@ public:
         hp.input_delay = input_delay;
         hp.paths_crc32 = local_paths_crc;
         hp.reserved = hello_flags;
-        // Refresh local user_opts right before handshake so recent Options edits are picked up!
-        local_user_opts_path = resolve_user_opts_path();
-        local_sim_opts = read_sim_opts_from_cfgpack(local_user_opts_path);
-        hp.sim_opts = local_sim_opts;
-        queue_peer(MsgType::Hello, &hp, sizeof(hp));
+        // Refresh local mods & user_opts right before handshake so recent Options edits are picked up!
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            refresh_local_prebattle_locked();
+            local_pb_agreed = false;
+            peer_prebattle_received = false;
+            pb_review_requested = false;
+            hp.paths_crc32 = local_paths_crc;
+            hp.sim_opts = local_sim_opts;
+            queue_peer_locked({MsgType::Hello, std::vector<uint8_t>(reinterpret_cast<uint8_t*>(&hp), reinterpret_cast<uint8_t*>(&hp) + sizeof(hp)), {}});
+            send_prebattle_sync_to_peer_locked();
+            push_prebattle_state_locked();
+        }
 
         if (local_pipe_connected.load()) {
             ProcessAttachedPayload ap{GetCurrentProcessId(), static_cast<uint8_t>(local_in_tac.load() ? 1 : 0), {}};
@@ -1202,6 +1535,9 @@ public:
         peer_battle_loaded.store(false);
         {
             std::lock_guard<std::mutex> lk(mtx);
+            peer_prebattle_received = false;
+            local_pb_agreed = false;
+            pb_review_requested = false;
             bool dropped_mid_battle = lockstep_running && (battle_started || next_commit_turn > input_delay + 4);
             lockstep_running = false;
             peer_outbox.clear();
@@ -1218,6 +1554,7 @@ public:
             } else {
                 warn_flags.store(0);
             }
+            push_prebattle_state_locked();
         }
         printf("[NET] Peer disconnected.\n");
         LOG_INFO("Peer disconnected");
@@ -1410,11 +1747,16 @@ int main(int argc, char** argv) {
     if (b.player_name == "Player" || b.player_name.empty()) b.player_name = b.is_host ? "Host" : "Client";
 
     gtmf::log::init("bridge", b.slot);
-    b.local_paths_crc = Bridge::compute_file_crc32("data\\paths.cfgpack");
     b.local_user_opts_path = Bridge::resolve_user_opts_path();
+    // Crash-proof startup recovery: if a previous Co-op session crashed leaving .coop_backup behind, restore it!
+    if (b.slot == 0 && !Bridge::is_process_running("starter_x64.exe")) {
+        b.restore_user_opts_backup_if_present("crash recovery on startup");
+    }
+    Bridge::read_mods_from_paths_cfgpack("data\\paths.cfgpack", b.local_mods_summary, b.local_paths_crc);
     b.local_sim_opts = Bridge::read_sim_opts_from_cfgpack(b.local_user_opts_path);
-    LOG_INFO("Bridge started (role=%s, slot=%d, port=%u, step=%u, delay=%u, paths_crc=0x%08X, auto_exit=%d, grace=%ums)",
-             b.is_host ? "HOST" : "CLIENT", b.slot, b.port, b.step_ms, b.input_delay, b.local_paths_crc,
+    LOG_INFO("Bridge started (role=%s, slot=%d, port=%u, step=%u, delay=%u, mods='%s' (0x%08X), auto_exit=%d, grace=%ums)",
+             b.is_host ? "HOST" : "CLIENT", b.slot, b.port, b.step_ms, b.input_delay,
+             b.local_mods_summary.c_str(), b.local_paths_crc,
              b.auto_exit_when_no_game ? 1 : 0, b.auto_exit_grace_ms);
     LOG_INFO("Local sim opts from '%s': %s", b.local_user_opts_path.c_str(), Bridge::format_sim_opts(b.local_sim_opts).c_str());
     printf("=============================================================\n");
