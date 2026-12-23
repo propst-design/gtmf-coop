@@ -51,6 +51,8 @@ namespace rva {
     constexpr size_t    PHYSIC_HUMAN_OFF_LCG      = 0x4BB0;   // soldier main simulation LCG state0
     constexpr uintptr_t PHYSIC_HUMAN_SWAY_TICK    = 0x0B95B0; // stolen = 15 bytes; close-up pose sway, 50 m camera check (hum, dt)
     constexpr uintptr_t PHYSIC_VEHICLE_WHEEL_FX   = 0x152360; // stolen = 15 bytes; per-wheel dust/dirt/track effects (vehicle, dt)
+    constexpr uintptr_t PHYSIC_WHEEL_DUST         = 0x15C8F0; // stolen = 19 bytes; one wheel, feeds the vehicle's sight-blocking dust
+    constexpr size_t    WHEEL_OFF_POS = 0x30, WHEEL_OFF_VEHICLE = 0x138;
     constexpr size_t    PHYSIC_VEHICLE_OFF_LCG    = 0xBD4;    // vehicle main simulation LCG state0
 
     // adv_game.codelib

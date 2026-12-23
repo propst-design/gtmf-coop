@@ -5,6 +5,10 @@
 #include "place_sync.h"
 #include "approx_math.h"
 #include "smooth_units.h"
+#include "tree_order.h"
+#include "smoke_sync.h"
+#include "shared_camera.h"
+#include "clean_memory.h"
 #include "plugin_host.h"
 #include "../common/azcf_opts.h"
 #include "../common/hook.h"
@@ -84,6 +88,13 @@ CodePatch g_physic_ptrhash_patches[] = {
         { 0x69,0xCB,0xB1,0x79,0x37,0x9E, 0x81,0xF1,0xDE,0x22,0x1D,0xB5, 0x8B,0xC1 },
         { 0x69,0x43,0x70,0xB1,0x79,0x37,0x9E, 0x35,0xDE,0x22,0x1D,0xB5, 0x8B,0xC8 },
         {}, false, "adv_physic+0x0E7F39 (unit hash #4)"
+    },
+    { // Two vehicles about to collide: the bigger one keeps going, and within 20% the one at the higher ADDRESS does
+      // (cmp rdi,rbx; seta al -> compare creation ids, then share the epilogue at 0x04D258)
+        0x04D263, 11,
+        { 0x48,0x3B,0xFB, 0x0F,0x97,0xC0, 0x48,0x8B,0x5C,0x24,0x30 },
+        { 0x8B,0x47,0x70, 0x3B,0x43,0x70, 0x0F,0x97,0xC0, 0xEB,0xEA },
+        {}, false, "adv_physic+0x04D263 (which vehicle gives way)"
     },
     // Gameplay decisions the engine takes from the distance to the LOCAL camera, which differs between the two PCs.
     { // climbing into a vehicle: over 1000 m away the soldier skips the animation -> always animate
@@ -180,6 +191,7 @@ hook::InlineHook g_hk_audio_tick;
 hook::InlineHook g_hk_human_voice_tick;
 hook::InlineHook g_hk_squad_voice_tick;
 hook::InlineHook g_hk_vehicle_wheel_fx;
+hook::InlineHook g_hk_wheel_dust;
 hook::InlineHook g_hk_human_sway_tick;
 
 // Per-soldier local cosmetic RNG for adv_physic!0x0BC9D0 (soldier voice barks) so audio
@@ -1768,8 +1780,12 @@ void __fastcall Detour_ThreadPoolInit(void* pool, uint32_t num_threads) {
     if (g_is_tacgame.load() && coop::LockstepManager::instance().get_hud_snapshot().bridge_connected) {
         if (HMODULE h_physic = GetModuleHandleA("adv_physic.codelib")) {
             apply_physic_ptrhash_patches(reinterpret_cast<uintptr_t>(h_physic));
+            tree_order::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("basic_physic.codelib")));
+            smoke_sync::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("adv_render.codelib")));
+            shared_camera::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("basic_render.codelib")),
+                                   reinterpret_cast<uintptr_t>(h_physic));
         }
-        approx_math::apply();
+        approx_math::apply(); clean_memory::install();
         LOG_INFO("ThreadPoolInit intercepted: requested=%u -> forcing 1 thread for Co-op determinism", num_threads);
         orig(pool, 1);
     } else {
@@ -1927,6 +1943,8 @@ void __fastcall Detour_HumanVoiceTick(void* hum) {
     ReleaseSRWLockExclusive(&g_voice_lcg_lock);
 }
 
+static thread_local uint32_t tl_wheel_fx_sim_lcg = 0;
+
 using VehicleWheelFx_t = void(__fastcall*)(void* vehicle, float sim_dt);
 
 // Wheel dust/dirt emitters only run (and only draw random numbers) when the wheel is near and in view of the
@@ -1942,29 +1960,47 @@ void __fastcall Detour_VehicleWheelFx(void* vehicle, float sim_dt) {
     auto* lcg_ptr = reinterpret_cast<uint32_t*>(
         reinterpret_cast<uintptr_t>(vehicle) + rva::PHYSIC_VEHICLE_OFF_LCG);
     const uint32_t saved_sim_lcg = *lcg_ptr;
+    tl_wheel_fx_sim_lcg = saved_sim_lcg;
     *lcg_ptr = tl_cosmetic_lcg;
     orig(vehicle, sim_dt);
     tl_cosmetic_lcg = *lcg_ptr;
     *lcg_ptr = saved_sim_lcg;
 }
 
+using WheelDust_t = void(__fastcall*)(void* wheel, float sim_dt, uint8_t wet);
+
+// Not all wheel dust is cosmetic: this part also sets how big the vehicle's next dust puff is (vehicle+0xD08), and
+// those puffs block line of sight. It runs on and off camera, but after camera-dependent draws from the same stream,
+// so start each wheel from numbers both PCs share.
+void __fastcall Detour_WheelDust(void* wheel, float sim_dt, uint8_t wet) {
+    auto orig = reinterpret_cast<WheelDust_t>(g_hk_wheel_dust.trampoline);
+    if (wheel && coop::LockstepManager::instance().is_lockstep_active()) {
+        auto* w = static_cast<uint8_t*>(wheel);
+        if (auto* vehicle = *reinterpret_cast<uint8_t**>(w + rva::WHEEL_OFF_VEHICLE)) {
+            uint32_t h = tl_wheel_fx_sim_lcg ^ 2166136261u;
+            for (size_t i = 0; i < 12; ++i) h = (h ^ w[rva::WHEEL_OFF_POS + i]) * 16777619u;
+            *reinterpret_cast<uint32_t*>(vehicle + rva::PHYSIC_VEHICLE_OFF_LCG) = h;
+        }
+    }
+    orig(wheel, sim_dt, wet);
+}
+
 using HumanSwayTick_t = void(__fastcall*)(void* hum, float sim_dt);
 
-// Close-up soldier pose sway only runs within 50 m of the LOCAL camera, yet draws three numbers per cycle from
-// the soldier's gameplay LCG. Same fix as the wheel effects: a separate cosmetic stream.
+// Aiming sway moves the soldier's head, where sight lines start, so both PCs must get the same sway. shared_camera
+// makes it run for everyone; here it gets its own numbers, the same on both PCs, instead of the soldier's gameplay LCG.
 void __fastcall Detour_HumanSwayTick(void* hum, float sim_dt) {
     auto orig = reinterpret_cast<HumanSwayTick_t>(g_hk_human_sway_tick.trampoline);
     if (!hum || !coop::LockstepManager::instance().is_lockstep_active()) {
         orig(hum, sim_dt);
         return;
     }
-    static thread_local uint32_t tl_cosmetic_lcg = 0x3C6EF35Fu;
     auto* lcg_ptr = reinterpret_cast<uint32_t*>(
         reinterpret_cast<uintptr_t>(hum) + rva::PHYSIC_HUMAN_OFF_LCG);
     const uint32_t saved_sim_lcg = *lcg_ptr;
-    *lcg_ptr = tl_cosmetic_lcg;
+    const uint32_t turn = coop::LockstepManager::instance().get_hud_snapshot().current_turn;
+    *lcg_ptr = (saved_sim_lcg ^ turn * 0x9E3779B1u) * 16777619u;
     orig(hum, sim_dt);
-    tl_cosmetic_lcg = *lcg_ptr;
     *lcg_ptr = saved_sim_lcg;
 }
 
@@ -3011,7 +3047,11 @@ bool install_all_hooks(bool& out_is_tacgame) {
     if (h_physic && out_is_tacgame) {
         if (coop::LockstepManager::instance().get_hud_snapshot().bridge_connected) {
             apply_physic_ptrhash_patches(reinterpret_cast<uintptr_t>(h_physic));
-            approx_math::apply();
+            tree_order::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("basic_physic.codelib")));
+            smoke_sync::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("adv_render.codelib")));
+            shared_camera::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("basic_render.codelib")),
+                                   reinterpret_cast<uintptr_t>(h_physic));
+            approx_math::apply(); clean_memory::install();
         }
         hook_iat_entry(h_physic, "KERNEL32.dll", "GetTickCount",
                        reinterpret_cast<void*>(&Detour_AdvPhysicGetTickCount),
@@ -3031,6 +3071,10 @@ bool install_all_hooks(bool& out_is_tacgame) {
             g_hk_vehicle_wheel_fx,
             reinterpret_cast<void*>(g_adv_physic + rva::PHYSIC_VEHICLE_WHEEL_FX),
             reinterpret_cast<void*>(&Detour_VehicleWheelFx), 15);
+        ok &= hook::install_inline(
+            g_hk_wheel_dust,
+            reinterpret_cast<void*>(g_adv_physic + rva::PHYSIC_WHEEL_DUST),
+            reinterpret_cast<void*>(&Detour_WheelDust), 19);
         ok &= hook::install_inline(
             g_hk_human_sway_tick,
             reinterpret_cast<void*>(g_adv_physic + rva::PHYSIC_HUMAN_SWAY_TICK),
@@ -3184,11 +3228,16 @@ void remove_all_hooks() {
         *reinterpret_cast<uint8_t*>(ts + 0x04)  = 0;
     }
     remove_physic_ptrhash_patches();
+    tree_order::remove();
+    smoke_sync::remove();
+    shared_camera::remove();
+    clean_memory::remove();
     approx_math::remove();
     unhook_env_pop_turret_vtable(g_base_main);
     hook::remove_inline(g_hk_squad_voice_tick);
     g_squad_voice_lcg_init = false;
     hook::remove_inline(g_hk_human_voice_tick);
+    hook::remove_inline(g_hk_wheel_dust);
     hook::remove_inline(g_hk_vehicle_wheel_fx);
     hook::remove_inline(g_hk_human_sway_tick);
     AcquireSRWLockExclusive(&g_voice_lcg_lock);
