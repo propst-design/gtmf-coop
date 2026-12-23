@@ -38,6 +38,10 @@ namespace rva {
     constexpr uintptr_t BASIC_GAME_CURSOR_TICK_THUNK = 0x111700; // 10-byte thunk + 6B int3 pad -> 14B direct jump
     constexpr uintptr_t BASIC_INPUT_TICK             = 0x005CF0; // stolen = 16 bytes (i_input::tick(inp, float dt))
 
+    // basic_sound.codelib (keep XAudio2 active & fed real frame dt during Deployment, Pause & wait frames)
+    constexpr uintptr_t BASIC_SOUND_ON_ACTIVATE      = 0x014E10; // stolen = 16 bytes (i_audioman::on_activate(this, bool active))
+    constexpr uintptr_t BASIC_SOUND_TICK             = 0x014EA0; // stolen = 14 bytes (i_audioman::tick(this, float dt))
+
     // adv_physic.codelib
     constexpr uintptr_t PHYSIC_HUMAN_VOICE_TICK   = 0x0BC9D0; // stolen = 18 bytes (cosmetic soldier voice barks)
     constexpr size_t    PHYSIC_HUMAN_OFF_LCG      = 0x4BB0;   // soldier main simulation LCG state0
@@ -61,6 +65,7 @@ namespace rva {
     constexpr uintptr_t INTERF_SERIALIZE_PHASE    = 0x15090; // void (intereff, uint8_t is_end_placement)
     constexpr uintptr_t INTERF_DO_END_PLACEMENT   = 0x154F0; // stolen = 16 bytes
     constexpr uintptr_t INTERF_DO_START_BATTLE    = 0x15580; // stolen = 16 bytes
+    constexpr uintptr_t INTERF_UPDATE_AUDIO_FADE  = 0x28BB0; // void (intereff) -> syncs i_audioman->set_fade_rate(+1/-1)
     constexpr uintptr_t INTERF_UI_TIMER_TICK      = 0x44230; // stolen = 16 bytes (pause menu & binocular/HUD dt update)
     constexpr uintptr_t INTERF_FRAME_UPDATE       = 0x545B0; // stolen = 18 bytes (guaranteed Frame-1 capture)
     constexpr uintptr_t INTERF_MAPEFF_TICK        = 0x5F090; // stolen = 15 bytes (i_mapeff::tick(map, float dt))

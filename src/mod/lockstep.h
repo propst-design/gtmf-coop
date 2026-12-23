@@ -98,6 +98,7 @@ public:
     bool is_lockstep_active() const { return m_lockstep_active.load(); }
     bool has_lockstep_ever_activated() const { return m_lockstep_ever_activated.load(); }
     bool is_host() const { return m_is_host.load(); }
+    bool is_role_known() const { return m_role_received.load(); }
     int  slot() const { return m_slot; }
     bool is_tacgame() const { return m_is_tacgame; }
     bool has_synced_seed(uint32_t& out_seed) const;
@@ -148,6 +149,7 @@ private:
     std::atomic<bool> m_lockstep_active{false};
     std::atomic<bool> m_lockstep_ever_activated{false};
     std::atomic<bool> m_is_host{true};
+    std::atomic<bool> m_role_received{false};
     std::atomic<bool> m_has_synced_seed{false};
     std::atomic<uint32_t> m_synced_seed{0};
     bool m_has_synced_sim_opts = false;

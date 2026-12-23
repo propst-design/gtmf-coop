@@ -1206,11 +1206,15 @@ public:
             lockstep_running = false;
             peer_outbox.clear();
             staged_placement_sub1.clear();
-            if (dropped_mid_battle) {
+            if (dropped_mid_battle || battle_session_aborted) {
                 battle_session_aborted = true;
                 warn_flags.store(WARN_PEER_DROPPED_MID_BATTLE);
-                LOG_WARN("Peer disconnected mid-battle (turn=%u, battle_started=%d) -> returning local game cleanly to SP",
-                         next_commit_turn, battle_started ? 1 : 0);
+                if (dropped_mid_battle) {
+                    LOG_WARN("Peer disconnected mid-battle (turn=%u, battle_started=%d) -> returning local game cleanly to SP",
+                             next_commit_turn, battle_started ? 1 : 0);
+                } else {
+                    LOG_WARN("Peer disconnected again after SP fallback -> preserving WARN_PEER_DROPPED_MID_BATTLE latch");
+                }
             } else {
                 warn_flags.store(0);
             }

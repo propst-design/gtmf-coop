@@ -142,6 +142,8 @@ hook::InlineHook g_hk_cursor_thunk;
 hook::InlineHook g_hk_camera_tick;
 hook::InlineHook g_hk_mapeff_tick;
 hook::InlineHook g_hk_input_tick;
+hook::InlineHook g_hk_audio_on_activate;
+hook::InlineHook g_hk_audio_tick;
 hook::InlineHook g_hk_human_voice_tick;
 hook::InlineHook g_hk_squad_voice_tick;
 
@@ -220,6 +222,7 @@ using InterfUiTimer_t   = void(__fastcall*)(void* intereff, float dt, uint8_t fo
 using PileffTick_t      = void(__fastcall*)(void* pileff, void* tick_ev);
 using AnimchUpdate_t    = void(__fastcall*)(void* animch, float dt);
 using FloatTick_t       = void(__fastcall*)(void* self, float dt);
+using AudioActivate_t   = void(__fastcall*)(void* audioman, uint8_t active);
 
 // Thread-local capture/replay guards (sim runs on main thread)
 thread_local bool     tl_capturing_order   = false;
@@ -234,6 +237,7 @@ thread_local bool     tl_frame_had_turn    = false;
 coop::CommittedTurn   g_pending_turn;
 TickSlice             g_active_slice{};
 std::atomic<bool>     g_outer_lockstep_armed{false};
+std::atomic<bool>     g_sp_fallback_permanent{false};
 
 std::atomic<bool> g_objman_vt_hooked{false};
 std::atomic<bool> g_ct_vt_hooked{false};
@@ -363,8 +367,18 @@ static int seh_patch_inmemory_user_opts(void* objman, const char* rel_path, cons
 }
 
 using EnvGetBool_t = uint8_t(__fastcall*)(void* env);
+EnvGetBool_t g_orig_EnvGetBlood     = nullptr;
 EnvGetBool_t g_orig_EnvGetPopTurret = nullptr;
+std::atomic<int> g_override_blood{-1};      // -1 = use local, 0/1 = Host synced value
 std::atomic<int> g_override_pop_turret{-1}; // -1 = use local, 0/1 = Host synced value
+
+uint8_t __fastcall Detour_EnvGetBlood(void* env) {
+    int ov = g_override_blood.load();
+    if (ov >= 0 && g_is_tacgame.load() && !coop::LockstepManager::instance().is_host()) {
+        return static_cast<uint8_t>(ov != 0 ? 1 : 0);
+    }
+    return g_orig_EnvGetBlood ? g_orig_EnvGetBlood(env) : 0;
+}
 
 uint8_t __fastcall Detour_EnvGetPopTurret(void* env) {
     int ov = g_override_pop_turret.load();
@@ -381,33 +395,75 @@ void hook_env_pop_turret_vtable(uintptr_t base_main) {
     void* expected_pop   = reinterpret_cast<void*>(base_main + rva::MAIN_ENV_GET_POP_TURRET);
     if (vt[rva::ENV_VT_GET_BLOOD / 8] != expected_blood ||
         vt[rva::ENV_VT_GET_POP_TURRET / 8] != expected_pop) {
-        LOG_WARN("Skipped i_env::get_pop_turret hook: vtable signature mismatch");
+        LOG_WARN("Skipped i_env vtable hook: signature mismatch");
         return;
     }
     DWORD old_prot = 0;
-    void** slot = &vt[rva::ENV_VT_GET_POP_TURRET / 8];
-    if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
-        g_orig_EnvGetPopTurret = reinterpret_cast<EnvGetBool_t>(*slot);
-        *slot = reinterpret_cast<void*>(&Detour_EnvGetPopTurret);
-        VirtualProtect(slot, sizeof(void*), old_prot, &old_prot);
-        LOG_INFO("Hooked i_env::get_pop_turret vtable (+0x28) for early Client sim-opt parity");
+    void** slot_blood = &vt[rva::ENV_VT_GET_BLOOD / 8];
+    void** slot_pop   = &vt[rva::ENV_VT_GET_POP_TURRET / 8];
+    if (VirtualProtect(slot_blood, 2 * sizeof(void*), PAGE_READWRITE, &old_prot)) {
+        g_orig_EnvGetBlood     = reinterpret_cast<EnvGetBool_t>(*slot_blood);
+        g_orig_EnvGetPopTurret = reinterpret_cast<EnvGetBool_t>(*slot_pop);
+        *slot_blood = reinterpret_cast<void*>(&Detour_EnvGetBlood);
+        *slot_pop   = reinterpret_cast<void*>(&Detour_EnvGetPopTurret);
+        VirtualProtect(slot_blood, 2 * sizeof(void*), old_prot, &old_prot);
+        LOG_INFO("Hooked i_env vtable (+0x20 get_blood, +0x28 get_pop_turret) for early Client sim-opt parity");
     }
 }
 
 void unhook_env_pop_turret_vtable(uintptr_t base_main) {
     if (!base_main || !g_orig_EnvGetPopTurret) return;
     auto** vt = reinterpret_cast<void**>(base_main + rva::MAIN_ENV_VTABLE);
-    void** slot = &vt[rva::ENV_VT_GET_POP_TURRET / 8];
+    void** slot_blood = &vt[rva::ENV_VT_GET_BLOOD / 8];
+    void** slot_pop   = &vt[rva::ENV_VT_GET_POP_TURRET / 8];
     DWORD old_prot = 0;
-    if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
-        *slot = reinterpret_cast<void*>(g_orig_EnvGetPopTurret);
-        VirtualProtect(slot, sizeof(void*), old_prot, &old_prot);
+    if (VirtualProtect(slot_blood, 2 * sizeof(void*), PAGE_READWRITE, &old_prot)) {
+        if (g_orig_EnvGetBlood) *slot_blood = reinterpret_cast<void*>(g_orig_EnvGetBlood);
+        *slot_pop = reinterpret_cast<void*>(g_orig_EnvGetPopTurret);
+        VirtualProtect(slot_blood, 2 * sizeof(void*), old_prot, &old_prot);
     }
+    g_orig_EnvGetBlood = nullptr;
     g_orig_EnvGetPopTurret = nullptr;
+    g_override_blood.store(-1);
     g_override_pop_turret.store(-1);
 }
 
 std::atomic<bool> g_audio_activate_ensured{false};
+std::atomic<bool> g_audio_mute_blocked_logged{false};
+std::atomic<bool> g_audio_diag_init_logged{false};
+std::atomic<bool> g_audio_diag_faded_logged{false};
+std::atomic<bool> g_audio_diag_battle_logged{false};
+
+struct AudioDiagState {
+    uint8_t  initialized;
+    uint8_t  is_active;
+    uint8_t  first_tick_done;
+    uint8_t  sound_enabled;
+    float    global_vol;
+    float    fade_rate;
+    float    fade_cur;
+    uint32_t voices;
+    void*    xaudio2;
+};
+
+static bool seh_read_audioman_state(void* audioman, AudioDiagState* out) {
+    if (!audioman || !out) return false;
+    __try {
+        auto* b = reinterpret_cast<const uint8_t*>(audioman);
+        out->initialized     = b[0x270];
+        out->is_active       = b[0x271];
+        out->first_tick_done = b[0x272];
+        out->sound_enabled   = b[0x26C];
+        out->global_vol      = *reinterpret_cast<const float*>(b + 0x220);
+        out->fade_rate       = *reinterpret_cast<const float*>(b + 0x250);
+        out->fade_cur        = *reinterpret_cast<const float*>(b + 0x254);
+        out->voices          = *reinterpret_cast<const uint32_t*>(b + 0x2CC);
+        out->xaudio2         = *reinterpret_cast<void* const*>(b + 0x1B8);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 
 using CreateFileA_t = HANDLE(WINAPI*)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 CreateFileA_t g_orig_ShellCreateFileA = nullptr;
@@ -1090,6 +1146,12 @@ bool should_swallow_alt_ping_msg(UINT msg) {
 
 // Steam-Overlay-safe class WndProc wrapper installed at RegisterClassExA time (zero GWLP_WNDPROC mutation!)
 LRESULT CALLBACK Detour_GameClassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    // Capture main game HWND during CreateWindowExA's synchronous WM_NCCREATE/WM_CREATE/WM_SIZE so
+    // Detour_MainGetForegroundWindow() is ALREADY active before base_main!0x202DA checks focus!
+    if (!g_game_hwnd.load() && hwnd && GetParent(hwnd) == nullptr &&
+        (msg == WM_NCCREATE || msg == WM_CREATE || msg == WM_SIZE)) {
+        g_game_hwnd.store(hwnd);
+    }
     // Route mouse/keyboard events to the in-game Co-op Menu & clickable HUD buttons first!
     if (overlay::handle_wnd_msg(hwnd, msg, static_cast<uintptr_t>(wp), static_cast<intptr_t>(lp))) {
         return 0;
@@ -1261,6 +1323,7 @@ UINT WINAPI Detour_InputGetRawInputBuffer(PRAWINPUT pData, PUINT pcbSize, UINT c
 
 std::atomic<bool> g_basic_render_hooked{false};
 std::atomic<bool> g_basic_input_hooked{false};
+std::atomic<bool> g_basic_sound_hooked{false};
 
 // IAT hook for adv_game!QueryPerformanceCounter:
 // adv_game.codelib uses QPC wall-clock budgets (e.g. 4.0ms time-slicer in i_divisions @ 0x11E152
@@ -1724,7 +1787,16 @@ void arm_outer_lockstep_if_ready();
 
 void __fastcall Detour_SetBattleSeed(void* objman, uint32_t seed) {
     ensure_objman_hooked(objman);
-    auto snap = coop::LockstepManager::instance().get_hud_snapshot();
+    auto& ls = coop::LockstepManager::instance();
+    auto snap = ls.get_hud_snapshot();
+    // Wait briefly for first PeerStatus from bridge so Client NEVER races ahead thinking it is Host!
+    if (snap.bridge_connected && !ls.is_role_known()) {
+        LOG_INFO("Waiting up to 2s for bridge role (PeerStatus) before SetBattleSeed...");
+        for (int w = 0; w < 200 && !ls.is_role_known(); ++w) {
+            Sleep(10);
+        }
+        snap = ls.get_hud_snapshot();
+    }
     // Only clamp live thread pool active count at objman+0x1798 when running Co-op (keep full threads in SP!)
     if (snap.bridge_connected) {
         uint32_t* pool_cnt = reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(objman) + 0x1798);
@@ -1734,15 +1806,15 @@ void __fastcall Detour_SetBattleSeed(void* objman, uint32_t seed) {
         }
     }
     uint32_t synced = 0;
-    if (!coop::LockstepManager::instance().is_host() && snap.bridge_connected) {
+    if (!ls.is_host() && snap.bridge_connected) {
         // Wait briefly for Host's BattleSeedSync so Client NEVER races ahead with a mismatched random seed!
-        if (!coop::LockstepManager::instance().has_synced_seed(synced)) {
+        if (!ls.has_synced_seed(synced)) {
             LOG_INFO("Client waiting up to 4s for Host BattleSeedSync before SetBattleSeed...");
-            for (int w = 0; w < 400 && !coop::LockstepManager::instance().has_synced_seed(synced); ++w) {
+            for (int w = 0; w < 400 && !ls.has_synced_seed(synced); ++w) {
                 Sleep(10);
             }
         }
-        if (coop::LockstepManager::instance().has_synced_seed(synced)) {
+        if (ls.has_synced_seed(synced)) {
             LOG_INFO("Client overriding DT1 battle_seed 0x%08X -> Host seed 0x%08X", seed, synced);
             seed = synced;
         } else {
@@ -1750,17 +1822,19 @@ void __fastcall Detour_SetBattleSeed(void* objman, uint32_t seed) {
         }
         // Also patch any pre-cached in-memory AZCF user_opts.cfgpack buffer in i_filesys with Host's sim opts!
         proto::SimOptsPayload host_opts{};
-        if (!coop::LockstepManager::instance().has_synced_sim_opts(host_opts)) {
-            for (int w = 0; w < 50 && !coop::LockstepManager::instance().has_synced_sim_opts(host_opts); ++w) {
+        if (!ls.has_synced_sim_opts(host_opts)) {
+            for (int w = 0; w < 50 && !ls.has_synced_sim_opts(host_opts); ++w) {
                 Sleep(10);
             }
         }
-        if (coop::LockstepManager::instance().has_synced_sim_opts(host_opts)) {
-            // Sync pop_turret immediately via i_env vtable override (i_env reads it ~2ms before SetBattleSeed!)
+        if (ls.has_synced_sim_opts(host_opts)) {
+            // Sync blood & pop_turret immediately via i_env vtable overrides (i_env reads them before SetBattleSeed!)
             for (size_t k = 0; k < proto::SIM_OPT_COUNT; ++k) {
-                if ((host_opts.valid_mask & (1u << k)) && strcmp(proto::kSimOptNames[k], "pop_turret") == 0) {
+                if (!(host_opts.valid_mask & (1u << k))) continue;
+                if (strcmp(proto::kSimOptNames[k], "pop_turret") == 0) {
                     g_override_pop_turret.store(host_opts.values[k] ? 1 : 0);
-                    break;
+                } else if (strcmp(proto::kSimOptNames[k], "blood") == 0) {
+                    g_override_blood.store(host_opts.values[k] ? 1 : 0);
                 }
             }
             std::string rel_opts = resolve_active_user_opts_relpath();
@@ -2005,7 +2079,7 @@ uint8_t __fastcall Detour_ReadTrackFrame(uint8_t* ts, void* timer) {
 }
 
 void arm_outer_lockstep_if_ready() {
-    if (!g_base_main || !g_adv_interf || g_outer_lockstep_armed.load()) return;
+    if (!g_base_main || !g_adv_interf || g_outer_lockstep_armed.load() || g_sp_fallback_permanent.load()) return;
     auto snap = coop::LockstepManager::instance().get_hud_snapshot();
     if (snap.bridge_connected && !snap.peer_dropped_mid_battle) {
         auto get_ts = reinterpret_cast<GetTrackState_t>(g_base_main + rva::MAIN_GET_TRACK_STATE);
@@ -2068,6 +2142,9 @@ void release_path_lockstep_barrier() {
 }
 
 void disarm_outer_lockstep_for_sp() {
+    if (coop::LockstepManager::instance().has_lockstep_ever_activated()) {
+        g_sp_fallback_permanent.store(true);
+    }
     release_path_lockstep_barrier();
     if (g_base_main && g_outer_lockstep_armed.exchange(false)) {
         auto get_ts = reinterpret_cast<GetTrackState_t>(g_base_main + rva::MAIN_GET_TRACK_STATE);
@@ -2369,6 +2446,54 @@ void __fastcall Detour_InputTick(void* inp, float dt) {
     orig(inp, dt);
 }
 
+void __fastcall Detour_AudioOnActivate(void* audioman, uint8_t active) {
+    if (g_is_tacgame.load() && is_coop_keepalive_active() && active == 0) {
+        if (!g_audio_mute_blocked_logged.exchange(true)) {
+            LOG_INFO("Blocked Co-op i_audioman::on_activate(0) mute/StopEngine attempt -> keeping XAudio2 active!");
+        }
+        active = 1;
+    }
+    auto orig = reinterpret_cast<AudioActivate_t>(g_hk_audio_on_activate.trampoline);
+    orig(audioman, active);
+}
+
+void __fastcall Detour_AudioTick(void* audioman, float dt) {
+    // 1. In Co-op, never starve XAudio2 during Deployment, Pause, or render-only wait frames
+    //    (base_main passes TrackState->visual_dt = 0.0f while paused, which freezes i_audioman's
+    //     1/60s accumulator & startup fade-in ramp at 0.0!). Always feed real wall-clock render dt.
+    if (g_outer_lockstep_armed.load()) {
+        dt = g_real_render_dt.load();
+    }
+    // 2. If i_audioman was deactivated before our on_activate hook attached, restore XAudio2 immediately!
+    AudioDiagState st{};
+    bool got_st = seh_read_audioman_state(audioman, &st);
+    if (got_st && g_is_tacgame.load() && is_coop_keepalive_active() && st.initialized && !st.is_active) {
+        LOG_INFO("i_audioman was inactive at tick (vol=%.2f fade=%.2f) -> restarting XAudio2 via on_activate(1)!",
+                 st.global_vol, st.fade_cur);
+        auto orig_act = reinterpret_cast<AudioActivate_t>(g_hk_audio_on_activate.trampoline);
+        if (orig_act) orig_act(audioman, 1);
+        got_st = seh_read_audioman_state(audioman, &st);
+    }
+    auto orig = reinterpret_cast<FloatTick_t>(g_hk_audio_tick.trampoline);
+    orig(audioman, dt);
+
+    if (got_st && st.initialized) {
+        if (!g_audio_diag_init_logged.exchange(true)) {
+            seh_read_audioman_state(audioman, &st);
+            LOG_INFO("i_audioman live (init): active=%u snd=%u vol=%.2f fade=%.2f rate=%.2f voices=%u xaudio2=%p dt=%.4f",
+                     st.is_active, st.sound_enabled, st.global_vol, st.fade_cur, st.fade_rate, st.voices, st.xaudio2, dt);
+        } else if (!g_audio_diag_faded_logged.load() && st.fade_cur >= 0.99f && !g_audio_diag_faded_logged.exchange(true)) {
+            seh_read_audioman_state(audioman, &st);
+            LOG_INFO("i_audioman live (faded-in): active=%u snd=%u vol=%.2f fade=%.2f rate=%.2f voices=%u xaudio2=%p dt=%.4f",
+                     st.is_active, st.sound_enabled, st.global_vol, st.fade_cur, st.fade_rate, st.voices, st.xaudio2, dt);
+        } else if (g_battle_phase_started.load() && !g_audio_diag_battle_logged.exchange(true)) {
+            seh_read_audioman_state(audioman, &st);
+            LOG_INFO("i_audioman live (battle): active=%u snd=%u vol=%.2f fade=%.2f rate=%.2f voices=%u xaudio2=%p dt=%.4f",
+                     st.is_active, st.sound_enabled, st.global_vol, st.fade_cur, st.fade_rate, st.voices, st.xaudio2, dt);
+        }
+    }
+}
+
 void __fastcall Detour_PileffTick(void* pileff, void* tick_ev) {
     // i_pileff::tick clears all caterpillar track link render buffers every outer render frame,
     // while adv_physic only re-submits track link matrices inside ctrl_tick.
@@ -2410,6 +2535,9 @@ void __fastcall Detour_AnimchUpdate(void* animch, float dt) {
 }
 
 void __fastcall Detour_InterfUpdate(void* intereff, float dt) {
+    if (!g_basic_sound_hooked.load()) {
+        ensure_late_module_hooks();
+    }
     if (g_intereff != intereff) {
         g_intereff = intereff;
         LOG_INFO("Captured i_intereff=%p on Frame-1 update", intereff);
@@ -2482,6 +2610,14 @@ void __fastcall Detour_InterfUpdate(void* intereff, float dt) {
     }
     if (mask_dig && saved_dig) {
         *dig_active = saved_dig;
+    }
+    // Keep i_audioman's 3D master fade_rate (+1.0 / -1.0) in sync with pause/phase/map state!
+    // In Co-op, Detour_CtrltimerTick updates *paused_ptr directly and replays DT3d sub=2 while
+    // paused=1, bypassing adv_interf's unpause handler and otherwise stranding fade_rate at -1.0!
+    if (g_adv_interf && (g_outer_lockstep_armed.load() || g_sp_fallback_permanent.load())) {
+        using UpdateAudioFade_t = void(__fastcall*)(void*);
+        auto update_fade = reinterpret_cast<UpdateAudioFade_t>(g_adv_interf + rva::INTERF_UPDATE_AUDIO_FADE);
+        update_fade(intereff);
     }
     // Sample live camera, tactical map, selected/claimed units, and ping hotkeys on the main thread
     update_diegetic_coop_scene(intereff, g_game_hwnd.load());
@@ -2830,6 +2966,8 @@ void remove_all_hooks() {
     AcquireSRWLockExclusive(&g_voice_lcg_lock);
     g_voice_lcg_map.clear();
     ReleaseSRWLockExclusive(&g_voice_lcg_lock);
+    hook::remove_inline(g_hk_audio_tick);
+    hook::remove_inline(g_hk_audio_on_activate);
     hook::remove_inline(g_hk_input_tick);
     hook::remove_inline(g_hk_mapeff_tick);
     hook::remove_inline(g_hk_interf_ui_timer);
@@ -2894,6 +3032,25 @@ void ensure_late_module_hooks() {
                         reinterpret_cast<void*>(&Detour_InputTick), 16);
                 }
                 LOG_INFO("Hooked basic_input.codelib focus-gated input, ClipCursor & smooth dt");
+            }
+        }
+    }
+    if (!g_basic_sound_hooked.load()) {
+        if (HMODULE h_snd = GetModuleHandleA("basic_sound.codelib")) {
+            if (!g_basic_sound_hooked.exchange(true)) {
+                if (g_is_tacgame.load()) {
+                    uintptr_t snd_base = reinterpret_cast<uintptr_t>(h_snd);
+                    bool ok_act = hook::install_inline(
+                        g_hk_audio_on_activate,
+                        reinterpret_cast<void*>(snd_base + rva::BASIC_SOUND_ON_ACTIVATE),
+                        reinterpret_cast<void*>(&Detour_AudioOnActivate), 16);
+                    bool ok_tick = hook::install_inline(
+                        g_hk_audio_tick,
+                        reinterpret_cast<void*>(snd_base + rva::BASIC_SOUND_TICK),
+                        reinterpret_cast<void*>(&Detour_AudioTick), 14);
+                    LOG_INFO("Hooked basic_sound.codelib (on_activate=%s, tick=%s) for Co-op audio keepalive & real-dt",
+                             ok_act ? "OK" : "FAIL", ok_tick ? "OK" : "FAIL");
+                }
             }
         }
     }

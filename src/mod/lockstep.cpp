@@ -274,6 +274,7 @@ void LockstepManager::on_ipc_message(proto::MsgType type, const uint8_t* data, s
         if (len < sizeof(proto::PeerStatusPayload)) break;
         const auto* st = reinterpret_cast<const proto::PeerStatusPayload*>(data);
         m_is_host.store(st->role == 0);
+        m_role_received.store(true);
         bool active = (st->peer_connected != 0) && (st->peer_in_tac != 0) && m_is_tacgame;
         if (active) m_lockstep_ever_activated.store(true);
         bool prev = m_lockstep_active.exchange(active);
