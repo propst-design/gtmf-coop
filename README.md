@@ -68,10 +68,10 @@ Both players share command of the same side vs. AI, have completely independent 
 *Last updated for v0.4.8.*
 
 **Current limits**
-- **Two-PC testing is thin.** v0.4.8 has been tested with two copies of the game on one PC. A full battle between two PCs has not been confirmed on it yet.
+- **Two-PC testing is thin, but it does work.** On v0.4.7, two players on separate PCs played for about 10 minutes in sync before a desync, which was traced to a bug in how orders were shared and fixed in v0.4.8. v0.4.8 itself has only been tested with two copies of the game on one PC so far.
 - **Long battles, heavy losses and aircraft** have had little testing.
 - **A desynced battle cannot recover.** Save the desync reports, then start a new battle.
-- **Pausing may still carry some risk.** An earlier version desynced on an unpause. v0.4.8 fixes the likely cause, but that is not proven.
+- **Avoid pausing if you can.** In another two-PC battle on v0.4.7, the game desynced at the moment it was unpaused, after about 6 minutes of fighting. v0.4.8 fixes the likely cause, but that is not proven.
 
 **Common mistakes**
 - **Different versions:** both players need the same co-op version. v0.4.8 cannot connect to older ones.
