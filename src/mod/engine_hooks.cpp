@@ -8,6 +8,7 @@
 #include "tree_order.h"
 #include "smoke_sync.h"
 #include "aircraft_order.h"
+#include "track_belt.h"
 #include "shared_camera.h"
 #include "clean_memory.h"
 #include "plugin_host.h"
@@ -1786,6 +1787,7 @@ void __fastcall Detour_ThreadPoolInit(void* pool, uint32_t num_threads) {
             shared_camera::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("basic_render.codelib")), reinterpret_cast<uintptr_t>(GetModuleHandleA("adv_render.codelib")),
                                    reinterpret_cast<uintptr_t>(h_physic));
             aircraft_order::install(reinterpret_cast<uintptr_t>(h_physic));
+            track_belt::install(reinterpret_cast<uintptr_t>(h_physic));
         }
         approx_math::apply(); clean_memory::install();
         LOG_INFO("ThreadPoolInit intercepted: requested=%u -> forcing 1 thread for Co-op determinism", num_threads);
@@ -3054,6 +3056,7 @@ bool install_all_hooks(bool& out_is_tacgame) {
             shared_camera::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("basic_render.codelib")), reinterpret_cast<uintptr_t>(GetModuleHandleA("adv_render.codelib")),
                                    reinterpret_cast<uintptr_t>(h_physic));
             aircraft_order::install(reinterpret_cast<uintptr_t>(h_physic));
+            track_belt::install(reinterpret_cast<uintptr_t>(h_physic));
             approx_math::apply(); clean_memory::install();
         }
         hook_iat_entry(h_physic, "KERNEL32.dll", "GetTickCount",
@@ -3234,6 +3237,7 @@ void remove_all_hooks() {
     tree_order::remove();
     smoke_sync::remove();
     aircraft_order::remove();
+    track_belt::remove();
     shared_camera::remove();
     clean_memory::remove();
     approx_math::remove();

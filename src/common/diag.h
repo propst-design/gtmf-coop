@@ -15,7 +15,7 @@
 
 namespace gtmf::diag {
 
-constexpr const char* MOD_VERSION = "0.4.5";
+constexpr const char* MOD_VERSION = "0.4.6";
 
 enum Kind : uint8_t { K_RNG = 0, K_SQUAD = 1, K_VEHICLE = 2, K_SOLDIER = 3, K_COUNT = 4 };
 constexpr uint32_t MASK_UNITS = (1u << K_SQUAD) | (1u << K_VEHICLE) | (1u << K_SOLDIER); // where units stand

@@ -33,7 +33,7 @@ cl /nologo /std:c++17 /O2 /MD /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /LD ^
    src\mod\clean_memory.cpp ^
    src\mod\tree_order.cpp ^
    src\mod\smoke_sync.cpp ^
-   src\mod\shared_camera.cpp src\mod\aircraft_order.cpp ^
+   src\mod\shared_camera.cpp src\mod\aircraft_order.cpp src\mod\track_belt.cpp ^
    src\mod\approx_math.cpp ^
    src\mod\engine_hooks.cpp ^
    src\mod\overlay.cpp ^
