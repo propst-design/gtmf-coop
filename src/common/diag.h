@@ -15,7 +15,7 @@
 
 namespace gtmf::diag {
 
-constexpr const char* MOD_VERSION = "0.4.4";
+constexpr const char* MOD_VERSION = "0.4.5";
 
 enum Kind : uint8_t { K_RNG = 0, K_SQUAD = 1, K_VEHICLE = 2, K_SOLDIER = 3, K_COUNT = 4 };
 constexpr uint32_t MASK_UNITS = (1u << K_SQUAD) | (1u << K_VEHICLE) | (1u << K_SOLDIER); // where units stand
@@ -319,7 +319,7 @@ private:
             std::string s = fmt("  %s: %d differ, %d only here, %d only on partner's PC", kind_name(k), differing[k], only_me[k], only_peer[k]);
             if (k >= K_VEHICLE && differing[k]) {
                 s += fmt(", furthest %.6f m apart", max_move[k]);
-                s += max_move[k] < 0.01f ? " (tiny: looks like CPU/maths rounding)" : " (large: looks like different placement or orders, or drift that began earlier)";
+                s += max_move[k] < 0.01f ? " (tiny: caught right after it began; the cause can be anything, not only CPU maths)" : " (large: looks like different placement or orders, or drift that began earlier)";
             }
             emit(s);
         }

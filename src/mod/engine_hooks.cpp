@@ -7,6 +7,7 @@
 #include "smooth_units.h"
 #include "tree_order.h"
 #include "smoke_sync.h"
+#include "aircraft_order.h"
 #include "shared_camera.h"
 #include "clean_memory.h"
 #include "plugin_host.h"
@@ -1782,8 +1783,9 @@ void __fastcall Detour_ThreadPoolInit(void* pool, uint32_t num_threads) {
             apply_physic_ptrhash_patches(reinterpret_cast<uintptr_t>(h_physic));
             tree_order::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("basic_physic.codelib")));
             smoke_sync::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("adv_render.codelib")));
-            shared_camera::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("basic_render.codelib")),
+            shared_camera::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("basic_render.codelib")), reinterpret_cast<uintptr_t>(GetModuleHandleA("adv_render.codelib")),
                                    reinterpret_cast<uintptr_t>(h_physic));
+            aircraft_order::install(reinterpret_cast<uintptr_t>(h_physic));
         }
         approx_math::apply(); clean_memory::install();
         LOG_INFO("ThreadPoolInit intercepted: requested=%u -> forcing 1 thread for Co-op determinism", num_threads);
@@ -3049,8 +3051,9 @@ bool install_all_hooks(bool& out_is_tacgame) {
             apply_physic_ptrhash_patches(reinterpret_cast<uintptr_t>(h_physic));
             tree_order::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("basic_physic.codelib")));
             smoke_sync::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("adv_render.codelib")));
-            shared_camera::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("basic_render.codelib")),
+            shared_camera::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("basic_render.codelib")), reinterpret_cast<uintptr_t>(GetModuleHandleA("adv_render.codelib")),
                                    reinterpret_cast<uintptr_t>(h_physic));
+            aircraft_order::install(reinterpret_cast<uintptr_t>(h_physic));
             approx_math::apply(); clean_memory::install();
         }
         hook_iat_entry(h_physic, "KERNEL32.dll", "GetTickCount",
@@ -3230,6 +3233,7 @@ void remove_all_hooks() {
     remove_physic_ptrhash_patches();
     tree_order::remove();
     smoke_sync::remove();
+    aircraft_order::remove();
     shared_camera::remove();
     clean_memory::remove();
     approx_math::remove();

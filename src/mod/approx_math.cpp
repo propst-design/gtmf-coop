@@ -20,6 +20,8 @@ uint32_t crc32(uint32_t crc, const uint8_t* p, size_t n) {
     return ~crc;
 }
 
+} // namespace
+
 // rel32 jumps need the new code within 2 GB of the module.
 uint8_t* alloc_near(uint8_t* base, size_t size) {
     const uintptr_t at = reinterpret_cast<uintptr_t>(base);
@@ -47,6 +49,7 @@ uint8_t* alloc_near(uint8_t* base, size_t size) {
     return nullptr;
 }
 
+namespace {
 template <class F> bool with_writable(uint8_t* p, size_t n, F f) {
     DWORD old = 0;
     if (!VirtualProtect(p, n, PAGE_EXECUTE_READWRITE, &old)) return false;

@@ -14,9 +14,11 @@ namespace {
 
 constexpr uintptr_t RVA_CAMERA_VTABLE = 0xEC9B0, RVA_DISTANCE = 0x43D50, RVA_VISIBLE = 0x45230; // basic_render
 constexpr size_t    SLOT_DISTANCE = 0xD0, SLOT_VISIBLE = 0xD8;
+constexpr uintptr_t RVA_SCENE_VTABLE = 0xBF530, RVA_DRAWN = 0x432B0, RVA_DETAIL = 0x45F20; // adv_render i_scenecplx
+constexpr size_t    SLOT_DRAWN = 0x40, SLOT_DETAIL = 0x48;
 constexpr float     SHARED_DISTANCE = 20.0f; // closer than every pose limit in adv_physic (28, 40, 50, 60, 80 m)
 
-uintptr_t g_table = 0, g_units_begin = 0, g_units_end = 0;
+uintptr_t g_table = 0, g_scene = 0, g_units_begin = 0, g_units_end = 0;
 
 bool shared(const void* caller) {
     const auto a = reinterpret_cast<uintptr_t>(caller);
@@ -31,14 +33,35 @@ int __fastcall Detour_Visible(void* camera, const float* point, float radius) {
     return shared(_ReturnAddress()) ? 0 : real_visible(camera, point, radius);
 }
 
+// The scene remembers what this PC drew in its last frame, and at which detail level (0 is the closest).
+using DrawnFn  = bool(__fastcall*)(void* scene, uint32_t instance);
+using DetailFn = int(__fastcall*)(void* scene, uint32_t instance, int* wanted);
+DrawnFn  real_drawn  = nullptr;
+DetailFn real_detail = nullptr;
+
+bool __fastcall Detour_Drawn(void* scene, uint32_t instance) {
+    return shared(_ReturnAddress()) ? true : real_drawn(scene, instance);
+}
+
+int __fastcall Detour_Detail(void* scene, uint32_t instance, int* wanted) {
+    if (!shared(_ReturnAddress())) return real_detail(scene, instance, wanted);
+    if (wanted) *wanted = 0;
+    return 0;
+}
+
 } // namespace
 
-bool install(uintptr_t render, uintptr_t physic) {
+bool install(uintptr_t render, uintptr_t scene, uintptr_t physic) {
     if (g_table) return true;
-    if (!render || !physic) return false;
+    if (!render || !scene || !physic) return false;
     auto* slots = reinterpret_cast<uintptr_t*>(render + RVA_CAMERA_VTABLE);
     if (slots[SLOT_DISTANCE / 8] != render + RVA_DISTANCE || slots[SLOT_VISIBLE / 8] != render + RVA_VISIBLE) {
         LOG_WARN("Shared camera: unexpected camera table in basic_render, unit poses may differ between PCs");
+        return false;
+    }
+    auto* drawn = reinterpret_cast<uintptr_t*>(scene + RVA_SCENE_VTABLE);
+    if (drawn[SLOT_DRAWN / 8] != scene + RVA_DRAWN || drawn[SLOT_DETAIL / 8] != scene + RVA_DETAIL) {
+        LOG_WARN("Shared camera: unexpected scene table in adv_render, unit poses may differ between PCs");
         return false;
     }
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(physic);
@@ -49,7 +72,12 @@ bool install(uintptr_t render, uintptr_t physic) {
                                      reinterpret_cast<void**>(&real_distance), true);
     ok &= hook::swap_vtable_slot(slots, SLOT_VISIBLE, reinterpret_cast<void*>(&Detour_Visible),
                                  reinterpret_cast<void**>(&real_visible), true);
+    ok &= hook::swap_vtable_slot(drawn, SLOT_DRAWN, reinterpret_cast<void*>(&Detour_Drawn),
+                                 reinterpret_cast<void**>(&real_drawn), true);
+    ok &= hook::swap_vtable_slot(drawn, SLOT_DETAIL, reinterpret_cast<void*>(&Detour_Detail),
+                                 reinterpret_cast<void**>(&real_detail), true);
     g_table = reinterpret_cast<uintptr_t>(slots);
+    g_scene = reinterpret_cast<uintptr_t>(drawn);
     LOG_INFO("Unit poses ignore the local camera in co-op: %s", ok ? "on" : "INCOMPLETE");
     return ok;
 }
@@ -59,7 +87,10 @@ void remove() {
     auto* slots = reinterpret_cast<void*>(g_table);
     if (real_distance) hook::swap_vtable_slot(slots, SLOT_DISTANCE, reinterpret_cast<void*>(real_distance), nullptr, true);
     if (real_visible)  hook::swap_vtable_slot(slots, SLOT_VISIBLE, reinterpret_cast<void*>(real_visible), nullptr, true);
-    g_table = 0;
+    auto* drawn = reinterpret_cast<void*>(g_scene);
+    if (real_drawn)  hook::swap_vtable_slot(drawn, SLOT_DRAWN, reinterpret_cast<void*>(real_drawn), nullptr, true);
+    if (real_detail) hook::swap_vtable_slot(drawn, SLOT_DETAIL, reinterpret_cast<void*>(real_detail), nullptr, true);
+    g_table = g_scene = 0;
 }
 
 } // namespace gtmf::shared_camera
