@@ -28,6 +28,15 @@ void LockstepManager::shutdown() {
     m_ipc.stop();
 }
 
+void LockstepManager::release_bridge() {
+    m_ipc.flush_outbox(200);
+    m_ipc.stop();
+    m_lockstep_active.store(false);
+    std::lock_guard<std::mutex> lk(m_mtx);
+    m_hud.peer_connected = false;
+    m_hud.peer_in_tac = false;
+}
+
 bool LockstepManager::has_synced_seed(uint32_t& out_seed) const {
     if (!m_has_synced_seed.load()) return false;
     out_seed = m_synced_seed.load();

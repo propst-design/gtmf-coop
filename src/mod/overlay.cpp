@@ -99,13 +99,8 @@ ID3D11DepthStencilState* g_ds = nullptr;
 std::vector<Vertex2D>   g_verts;
 std::atomic<bool>       g_visible{true};
 std::atomic<bool>       g_menu_open{false};
-bool                    g_f6_prev = false;
-bool                    g_f8_prev = false;
-bool                    g_f9_prev = false;
-bool                    g_f10_prev = false;
-bool                    g_speed_prev = false;
+bool                    g_menu_key_prev = false;
 bool                    g_user_toggled_hud = false;
-uint16_t                g_speed_idx = 1; // 0=50, 1=100, 2=200
 
 // In-Game Co-op Menu state (main UI thread)
 struct MenuConfig {
@@ -119,6 +114,9 @@ struct MenuConfig {
     bool        show_unit_markers = true;
     bool        show_claims       = true;
     bool        compact_hud       = false;
+    bool        hud_min           = false;
+    int         hud_x             = -1;   // 0..1000 = share of the free space left/above the panel, -1 = default corner
+    int         hud_y             = -1;
 };
 
 struct UiRect {
@@ -139,7 +137,12 @@ float       g_click_x = 0.0f;
 float       g_click_y = 0.0f;
 float       g_last_sw = 1280.0f;
 float       g_last_sh = 720.0f;
-UiRect      g_pill_rect{};           // Clickable [F6] CO-OP pill / button hit rect
+UiRect      g_pill_rect{};           // Clickable CO-OP pill / button hit rect
+UiRect      g_hud_rect{};            // whole co-op panel in battle: drag to move
+UiRect      g_min_rect{};            // [-] button on it
+bool        g_hud_press = false;     // left button went down on the panel
+bool        g_hud_moved = false;
+float       g_grab_x = 0.0f, g_grab_y = 0.0f, g_press_x = 0.0f, g_press_y = 0.0f;
 float       g_menu_anim = 0.0f;      // 0..1 smooth fade/slide
 uint64_t    g_last_frame_ms = 0;
 std::string g_toast_msg;
@@ -168,6 +171,13 @@ void load_menu_config() {
     g_cfg.show_unit_markers = GetPrivateProfileIntA("ui", "show_unit_markers", 1, ".\\gtmf_coop.ini") != 0;
     g_cfg.show_claims       = GetPrivateProfileIntA("ui", "show_claims", 1, ".\\gtmf_coop.ini") != 0;
     g_cfg.compact_hud       = GetPrivateProfileIntA("ui", "compact_hud", 0, ".\\gtmf_coop.ini") != 0;
+    g_cfg.hud_min           = GetPrivateProfileIntA("ui", "hud_min", 0, ".\\gtmf_coop.ini") != 0;
+    auto pos = [](const char* key) {
+        const int v = static_cast<int>(GetPrivateProfileIntA("ui", key, -1, ".\\gtmf_coop.ini"));
+        return v >= 0 && v <= 1000 ? v : -1;
+    };
+    g_cfg.hud_x = pos("hud_x");
+    g_cfg.hud_y = pos("hud_y");
 }
 
 void save_menu_config() {
@@ -182,6 +192,11 @@ void save_menu_config() {
     WritePrivateProfileStringA("ui", "show_unit_markers", g_cfg.show_unit_markers ? "1" : "0", ".\\gtmf_coop.ini");
     WritePrivateProfileStringA("ui", "show_claims",       g_cfg.show_claims ? "1" : "0", ".\\gtmf_coop.ini");
     WritePrivateProfileStringA("ui", "compact_hud",       g_cfg.compact_hud ? "1" : "0", ".\\gtmf_coop.ini");
+    WritePrivateProfileStringA("ui", "hud_min",           g_cfg.hud_min ? "1" : "0", ".\\gtmf_coop.ini");
+    snprintf(num, sizeof(num), "%d", g_cfg.hud_x);
+    WritePrivateProfileStringA("ui", "hud_x", num, ".\\gtmf_coop.ini");
+    snprintf(num, sizeof(num), "%d", g_cfg.hud_y);
+    WritePrivateProfileStringA("ui", "hud_y", num, ".\\gtmf_coop.ini");
 }
 
 void stop_coop_bridge_from_menu() {
@@ -1199,7 +1214,7 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
         push_text(cx + 12.0f, dy + 34.0f, 1.35f, dep_txt, 0.95f, 0.96f, 0.89f, a, sw, sh);
         bool can_rdy = snap.lockstep_active && !snap.battle_started;
         if (ui_button(cx + cw - 196.0f, dy + 14.0f, 184.0f, 40.0f,
-                      snap.local_deploy_ready ? "UNREADY (F8)" : "READY UP (F8)", 1.35f,
+                      snap.local_deploy_ready ? "UNREADY" : "READY UP", 1.35f,
                       0.32f, 0.88f, 0.44f, snap.local_deploy_ready, !can_rdy, a, sw, sh)) {
             coop::LockstepManager::instance().request_deploy_ready();
         }
@@ -1209,7 +1224,7 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
         push_text(cx, sy2 - 2.0f, 1.15f, "SYNCHRONIZED BATTLE CONTROLS", 0.72f, 0.78f, 0.66f, a, sw, sh);
         bool in_tac = snap.lockstep_active;
         if (ui_button(cx, sy2 + 16.0f, 240.0f, 42.0f,
-                      snap.paused ? "RESUME BATTLE (F10)" : "PAUSE BATTLE (F10)", 1.30f,
+                      snap.paused ? "RESUME BATTLE" : "PAUSE BATTLE", 1.30f,
                       0.94f, 0.76f, 0.28f, snap.paused, !in_tac, a, sw, sh)) {
             coop::LockstepManager::instance().request_pause_toggle();
         }
@@ -1506,7 +1521,7 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
     } else {
         // --- TAB 2: MARKERS & HUD + HOTKEY GUIDE ---
         bool hud_on = g_visible.load();
-        if (ui_checkbox(cx, cy + 2.0f, cw, 32.0f, "Show Co-op Status HUD Overlay (F9)", hud_on, a, sw, sh)) {
+        if (ui_checkbox(cx, cy + 2.0f, cw, 32.0f, "Show Co-op Status HUD Overlay", hud_on, a, sw, sh)) {
             g_user_toggled_hud = true;
             g_visible.store(hud_on);
         }
@@ -1521,9 +1536,9 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
         push_rect(cx, hy, cw, 126.0f, 0.05f, 0.07f, 0.06f, 0.90f * a, sw, sh);
         push_border(cx, hy, cw, 126.0f, 1.0f, 0.30f, 0.36f, 0.28f, 0.80f * a, sw, sh);
         push_text(cx + 12.0f, hy + 10.0f, 1.25f, "QUICK HOTKEY REFERENCE", 0.94f, 0.76f, 0.28f, a, sw, sh);
-        push_text(cx + 12.0f, hy + 32.0f, 1.15f, "F6             : OPEN / CLOSE THIS CO-OP MENU", 0.86f, 0.90f, 0.84f, a, sw, sh);
-        push_text(cx + 12.0f, hy + 50.0f, 1.15f, "F8             : TOGGLE DEPLOYMENT READY-UP", 0.86f, 0.90f, 0.84f, a, sw, sh);
-        push_text(cx + 12.0f, hy + 68.0f, 1.15f, "F9 / F10       : TOGGLE HUD  |  CO-OP PAUSE (CTRL+F10 SPEED)", 0.86f, 0.90f, 0.84f, a, sw, sh);
+        push_text(cx + 12.0f, hy + 32.0f, 1.15f, "CTRL+F8        : OPEN / CLOSE THIS CO-OP MENU", 0.86f, 0.90f, 0.84f, a, sw, sh);
+        push_text(cx + 12.0f, hy + 50.0f, 1.15f, "ENTER          : FINISH DEPLOYMENT = READY UP (SHARED)", 0.86f, 0.90f, 0.84f, a, sw, sh);
+        push_text(cx + 12.0f, hy + 68.0f, 1.15f, "GAME PAUSE, SPEED : SHARED WITH YOUR PARTNER", 0.86f, 0.90f, 0.84f, a, sw, sh);
         push_text(cx + 12.0f, hy + 86.0f, 1.15f, "ALT+LMB/RMB/E  : MOVE / ENEMY / DEFEND TACTICAL PING", 0.86f, 0.90f, 0.84f, a, sw, sh);
         push_text(cx + 12.0f, hy + 104.0f, 1.15f, "ALT+T          : CLAIM / RELEASE SELECTED PLATOON", 0.86f, 0.90f, 0.84f, a, sw, sh);
     }
@@ -1535,7 +1550,7 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
     if (!g_toast_msg.empty() && now < g_toast_until_ms) {
         push_text(mx + 16.0f, fy + 10.0f, 1.18f, g_toast_msg.c_str(), 0.96f, 0.82f, 0.34f, a, sw, sh);
     } else {
-        push_text(mx + 16.0f, fy + 10.0f, 1.10f, "[F6 / ESC] CLOSE MENU   |   CONFIG AUTO-SAVED TO GTMF_COOP.INI",
+        push_text(mx + 16.0f, fy + 10.0f, 1.10f, "[CTRL+F8 / ESC] CLOSE MENU   |   CONFIG AUTO-SAVED TO GTMF_COOP.INI",
                   0.58f, 0.66f, 0.56f, a, sw, sh);
     }
 
@@ -1549,54 +1564,42 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
     g_click_pending = false;
 }
 
+// Ctrl+F8 opens the co-op menu.
+bool is_menu_chord() {
+    return (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 && (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+}
+
 void poll_hotkeys(const coop::HudSnapshot& snap) {
     // Only process hotkeys for the currently focused window (critical for 1-PC 2-instance testing!)
     if (g_tracked_hwnd && engine::get_real_foreground_window() != g_tracked_hwnd) {
-        g_f6_prev = g_f8_prev = g_f9_prev = g_f10_prev = g_speed_prev = false;
+        g_menu_key_prev = false;
         return;
     }
-    bool f6   = (GetAsyncKeyState(VK_F6)  & 0x8000) != 0;
-    if (f6 && !g_f6_prev) {
-        set_menu_open(!g_menu_open.load(), &snap);
-    }
-    g_f6_prev = f6;
+    // One key only: the game binds every plain function key, and pause, speed and finishing deployment are already shared
+    // through the game's own controls.
+    const bool menu_key = is_menu_chord();
+    if (menu_key && !g_menu_key_prev) set_menu_open(!g_menu_open.load(), &snap);
+    g_menu_key_prev = menu_key;
+}
 
-    // Pause gameplay hotkeys while typing/interacting inside the Co-op Menu
-    if (g_menu_open.load()) {
-        g_f8_prev = g_f9_prev = g_f10_prev = g_speed_prev = false;
-        return;
+// Battle panel position: the default corner, or where the player dragged it. Stored as a share of the free space, so it
+// stays on screen at any resolution and panel size.
+void place_hud(float w, float h, float sw, float sh, float& px, float& py) {
+    px = (sw - w - 56.0f > 190.0f) ? (sw - w - 56.0f) : 190.0f;
+    py = 48.0f;
+    if (g_cfg.hud_x >= 0 && g_cfg.hud_y >= 0) {
+        px = g_cfg.hud_x * 0.001f * (sw > w ? sw - w : 0.0f);
+        py = g_cfg.hud_y * 0.001f * (sh > h ? sh - h : 0.0f);
     }
+    g_hud_rect = {px, py, w, h};
+}
 
-    bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-    bool f8   = (GetAsyncKeyState(VK_F8)  & 0x8000) != 0;
-    bool f9   = (GetAsyncKeyState(VK_F9)  & 0x8000) != 0;
-    bool f10  = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
-    // Note: bare F11 is GTMF's own default Pause key (do_pause), so use Ctrl+F10 for Co-op speed!
-    bool spd_key = ctrl && f10;
-    bool pause_key = !ctrl && f10;
-
-    if (f8 && !g_f8_prev && snap.lockstep_active && !snap.battle_started) {
-        coop::LockstepManager::instance().request_deploy_ready();
-    }
-    if (f9 && !g_f9_prev) {
-        g_user_toggled_hud = true;
-        g_visible.store(!g_visible.load());
-    }
-    if (pause_key && !g_f10_prev && snap.lockstep_active) {
-        coop::LockstepManager::instance().request_pause_toggle();
-    }
-    if (spd_key && !g_speed_prev && snap.lockstep_active) {
-        static const uint16_t speeds[3] = {50, 100, 200};
-        if (snap.speed_x100 <= 60) g_speed_idx = 0;
-        else if (snap.speed_x100 <= 140) g_speed_idx = 1;
-        else g_speed_idx = 2;
-        g_speed_idx = (g_speed_idx + 1) % 3;
-        coop::LockstepManager::instance().request_speed_set(speeds[g_speed_idx]);
-    }
-    g_f8_prev = f8;
-    g_f9_prev = f9;
-    g_f10_prev = pause_key;
-    g_speed_prev = spd_key;
+void draw_min_button(float x, float y, float h, float sw, float sh) {
+    g_min_rect = {x, y, 24.0f, h};
+    const bool hover = !g_menu_open.load() && g_min_rect.contains(g_mouse_x, g_mouse_y);
+    push_rect(x, y, 24.0f, h, hover ? 0.24f : 0.13f, hover ? 0.28f : 0.16f, hover ? 0.18f : 0.13f, 0.94f, sw, sh);
+    push_border(x, y, 24.0f, h, 1.0f, 0.78f, 0.66f, 0.30f, hover ? 1.0f : 0.68f, sw, sh);
+    push_rect(x + 7.0f, y + h * 0.5f - 1.0f, 10.0f, 2.0f, 0.96f, 0.94f, 0.84f, 1.0f, sw, sh);
 }
 
 void render_hud(IDXGISwapChain* sc) {
@@ -1636,6 +1639,8 @@ void render_hud(IDXGISwapChain* sc) {
 
     if (!show_main_menu_pill && !show_hud_card && !show_menu && !has_plg && !show_drop_banner && !show_screen_toast) {
         g_pill_rect = {};
+        g_hud_rect = {};
+        g_min_rect = {};
         return;
     }
 
@@ -1644,6 +1649,8 @@ void render_hud(IDXGISwapChain* sc) {
 
     g_verts.clear();
     g_pill_rect = {};
+    g_hud_rect = {};
+    g_min_rect = {};
 
     // In 1-PC split-window mode, draw a crisp 3px focus border so it is unmistakable which side has input!
     if (engine::is_split_window_mode() && snap.bridge_connected) {
@@ -1676,7 +1683,7 @@ void render_hud(IDXGISwapChain* sc) {
     else if (snap.peer_connected)    { lr = 0.26f; lg = 0.86f; lb = 0.94f; }
     else if (!snap.bridge_connected) { lr = 0.55f; lg = 0.55f; lb = 0.55f; }
 
-    // Main Menu (opgame): sleek clickable [F6] CO-OP launcher pill (works even on direct Steam PLAY!)
+    // Main Menu (opgame): sleek clickable CO-OP launcher pill (works even on direct Steam PLAY!)
     if (show_main_menu_pill && !show_hud_card) {
         float px = 14.0f, py = 44.0f, pw = 228.0f, ph = 28.0f;
         g_pill_rect = {px, py, pw, ph};
@@ -1686,13 +1693,30 @@ void render_hud(IDXGISwapChain* sc) {
         push_rect(px, py, pw, 2.0f, 0.78f, 0.66f, 0.30f, hover ? 1.0f : 0.85f, sw, sh);
         push_border(px, py, pw, ph, 1.0f, hover ? 0.88f : 0.38f, hover ? 0.74f : 0.44f, hover ? 0.34f : 0.34f, 0.85f, sw, sh);
         push_rect(px + 10.0f, py + 9.0f, 10.0f, 10.0f, lr, lg, lb, 1.0f, sw, sh);
-        push_text(px + 28.0f, py + 9.0f, 1.35f, "[F6] CO-OP MENU", 0.96f, 0.97f, 0.91f, 1.0f, sw, sh);
+        push_text(px + 28.0f, py + 9.0f, 1.35f, "CO-OP MENU", 0.96f, 0.97f, 0.91f, 1.0f, sw, sh);
+    } else if (show_hud_card && is_tac && g_cfg.hud_min) {
+        // Minimized: a small tag that still says when something needs attention. Click restores it, dragging moves it.
+        const bool differ = show_deploy_bar && diag_capture::unit_match().differ;
+        const char* tag = snap.desync_detected ? "DESYNC" : snap.peer_dropped_mid_battle ? "PARTNER LEFT" : show_warn_bar ? "WARNING"
+                        : differ ? "SQUADS DIFFER" : show_deploy_bar ? (snap.local_deploy_ready ? "READY" : "READY UP")
+                        : snap.paused ? "PAUSED" : "CO-OP";
+        const float pw = 38.0f + static_cast<float>(strlen(tag)) * 6.0f * 1.25f, ph = 26.0f;
+        float px, py;
+        place_hud(pw, ph, sw, sh, px, py);
+        const bool hover = !g_menu_open.load() && g_hud_rect.contains(g_mouse_x, g_mouse_y);
+        push_rect(px, py, pw, ph, hover ? 0.13f : 0.07f, hover ? 0.16f : 0.09f, hover ? 0.13f : 0.08f, 0.88f, sw, sh);
+        push_border(px, py, pw, ph, 1.0f, 0.56f, 0.64f, 0.44f, hover ? 1.0f : 0.80f, sw, sh);
+        push_rect(px + 10.0f, py + 8.0f, 10.0f, 10.0f, lr, lg, lb, 1.0f, sw, sh);
+        push_text(px + 28.0f, py + 8.0f, 1.25f, tag, 0.95f, 0.97f, 0.91f, 1.0f, sw, sh);
     } else if (show_hud_card) {
         // In tacgame, anchor top-right clear of top toolbar (y<40), right-edge icons (54px),
         // AND the left-hand Unit Info Panel (x<180)! In opgame, keep top-left.
         float card_w = (g_cfg.compact_hud && !snap.desync_detected && !show_deploy_bar && !show_warn_bar) ? 492.0f : 564.0f;
-        float px = is_tac ? ((sw - card_w - 56.0f > 190.0f) ? (sw - card_w - 56.0f) : 190.0f) : 12.0f;
-        float py = is_tac ? 48.0f : 44.0f;
+        const float card_h = card_w < 500.0f ? 30.0f : (snap.desync_detected || show_deploy_bar || show_warn_bar) ? 102.0f : 76.0f;
+        float px = 12.0f, py = 44.0f;
+        if (is_tac) {
+            place_hud(card_w, card_h, sw, sh, px, py);
+        }
         if (g_cfg.compact_hud && !snap.desync_detected && !show_deploy_bar && !show_warn_bar) {
             float pw = 492.0f, ph = 30.0f;
             push_rect(px + 2.0f, py + 2.0f, pw, ph, 0.0f, 0.0f, 0.0f, 0.45f, sw, sh);
@@ -1713,7 +1737,7 @@ void render_hud(IDXGISwapChain* sc) {
                       h ? 0.24f : 0.14f, h ? 0.28f : 0.17f, h ? 0.20f : 0.14f, 0.95f, sw, sh);
             push_border(g_pill_rect.x, g_pill_rect.y, g_pill_rect.w, g_pill_rect.h, 1.0f,
                         0.78f, 0.66f, 0.30f, h ? 1.0f : 0.70f, sw, sh);
-            push_text_centered(g_pill_rect.x, g_pill_rect.y, g_pill_rect.w, g_pill_rect.h, 1.10f, "F6 MENU",
+            push_text_centered(g_pill_rect.x, g_pill_rect.y, g_pill_rect.w, g_pill_rect.h, 1.10f, "MENU",
                                0.96f, 0.94f, 0.84f, 1.0f, sw, sh);
         } else {
             float pw = 564.0f;
@@ -1734,21 +1758,21 @@ void render_hud(IDXGISwapChain* sc) {
                      snap.peer_connected ? (snap.peer_name.empty() ? "LINKED" : snap.peer_name.c_str()) : "NONE",
                      snap.rtt_ms, snap.effective_delay, snap.current_turn, snap.speed_x100 / 100.0f,
                      snap.paused ? "[PAUSED]" : (snap.stalled ? "[SYNCING]" : ""));
-            snprintf(line3, sizeof(line3), "SEED:%08X DT1:%08X ORD:%u/%u [F6 MENU F9 HUD F10 PAUSE ALT+CLK PING]",
+            snprintf(line3, sizeof(line3), "SEED:%08X DT1:%08X ORD:%u/%u [CTRL+F8 MENU  ALT+CLK PING]",
                      snap.battle_seed, snap.last_dt1_hash, snap.orders_sent, snap.orders_executed);
 
             push_text(px + 28.0f, py + 10.0f, 1.40f, line1, 0.95f, 0.97f, 0.91f, 1.0f, sw, sh);
             push_text(px + 12.0f, py + 32.0f, 1.25f, line2, 0.80f, 0.86f, 0.76f, 1.0f, sw, sh);
             push_text(px + 12.0f, py + 52.0f, 1.12f, line3, 0.64f, 0.72f, 0.60f, 1.0f, sw, sh);
 
-            // Clickable [F6 MENU] button integrated neatly at top-right of HUD card
+            // Clickable menu button integrated neatly at top-right of HUD card
             g_pill_rect = {px + pw - 96.0f, py + 6.0f, 88.0f, 20.0f};
             bool h = !g_menu_open.load() && g_pill_rect.contains(g_mouse_x, g_mouse_y);
             push_rect(g_pill_rect.x, g_pill_rect.y, g_pill_rect.w, g_pill_rect.h,
                       h ? 0.24f : 0.13f, h ? 0.28f : 0.16f, h ? 0.18f : 0.13f, 0.94f, sw, sh);
             push_border(g_pill_rect.x, g_pill_rect.y, g_pill_rect.w, g_pill_rect.h, 1.0f,
                         0.78f, 0.66f, 0.30f, h ? 1.0f : 0.68f, sw, sh);
-            push_text_centered(g_pill_rect.x, g_pill_rect.y, g_pill_rect.w, g_pill_rect.h, 1.05f, "F6 MENU",
+            push_text_centered(g_pill_rect.x, g_pill_rect.y, g_pill_rect.w, g_pill_rect.h, 1.05f, "MENU",
                                0.96f, 0.94f, 0.84f, 1.0f, sw, sh);
 
             if (snap.version_mismatch) {
@@ -1768,13 +1792,13 @@ void render_hud(IDXGISwapChain* sc) {
                 push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, 0.48f, 0.28f, 0.06f, 0.96f, sw, sh);
                 push_text(px + 14.0f, py + 77.0f, 1.18f,
                           is_tac ? "USER MOD MISMATCH -- MATCH MODS ON BOTH PCS!"
-                                 : "USER MOD MISMATCH -- PRESS F6 TO REVIEW!",
+                                 : "USER MOD MISMATCH -- OPEN CO-OP MENU TO REVIEW!",
                           1.0f, 0.95f, 0.82f, 1.0f, sw, sh);
             } else if (snap.sim_opts_mismatch) {
                 push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, 0.48f, 0.28f, 0.06f, 0.96f, sw, sh);
                 push_text(px + 14.0f, py + 77.0f, 1.18f,
-                          is_tac ? "SIM OPTIONS DIFFER -- SYNC IN F6 PRE-BATTLE TAB!"
-                                 : "SIM OPTIONS DIFFER -- PRESS F6 TO COMPARE & SYNC!",
+                          is_tac ? "SIM OPTIONS DIFFER -- SYNC IN PRE-BATTLE TAB!"
+                                 : "SIM OPTIONS DIFFER -- OPEN CO-OP MENU TO COMPARE & SYNC!",
                           1.0f, 0.95f, 0.82f, 1.0f, sw, sh);
             } else if (show_deploy_bar) {
                 bool host_rdy   = snap.is_host ? snap.local_deploy_ready : snap.peer_deploy_ready;
@@ -1784,8 +1808,8 @@ void render_hud(IDXGISwapChain* sc) {
                 float bb = snap.local_deploy_ready ? 0.16f : 0.10f;
                 push_rect(px + 8.0f, py + 72.0f, pw - 16.0f, 22.0f, br, bg, bb, 0.94f, sw, sh);
                 const bool differ = diag_capture::unit_match().differ;
-                snprintf(line4, sizeof(line4), "%s: HOST[%s] CLIENT[%s]  [F8 %s]",
-                         differ ? "SQUADS DIFFER, F8 x2 FORCES" : "BOTH ARRANGE TROOPS",
+                snprintf(line4, sizeof(line4), "%s: HOST[%s] CLIENT[%s]  [%s]",
+                         differ ? "SQUADS DIFFER, READY x2 FORCES" : "BOTH ARRANGE TROOPS",
                          host_rdy ? "READY" : "WAIT",
                          client_rdy ? "READY" : "WAIT",
                          snap.local_deploy_ready ? "UNREADY" : "READY UP");
@@ -1794,7 +1818,12 @@ void render_hud(IDXGISwapChain* sc) {
         }
     }
 
-    // Unmistakable top-center disconnect banner (visible even when F9 hid the HUD!)
+    if (is_tac && show_hud_card && !g_cfg.hud_min) {
+        const bool one_line = g_hud_rect.h < 40.0f;
+        draw_min_button(g_hud_rect.x + g_hud_rect.w - 126.0f, g_hud_rect.y + (one_line ? 4.0f : 6.0f), one_line ? 22.0f : 20.0f, sw, sh);
+    }
+
+    // Unmistakable top-center disconnect banner (visible even when the HUD is hidden!)
     if (show_drop_banner && !show_menu) {
         float pulse = 0.65f + 0.35f * sinf(static_cast<float>(GetTickCount64() % 1200ULL) * (6.283185f / 1200.0f));
         const char* btxt = "PARTNER DISCONNECTED -- NOW PLAYING SINGLE-PLAYER (START FRESH BATTLE FOR CO-OP)";
@@ -1970,6 +1999,10 @@ bool is_menu_open() {
     return g_menu_open.load();
 }
 
+bool is_dragging_panel() {
+    return g_hud_press;
+}
+
 bool handle_wnd_msg(void* hwnd_ptr, unsigned int msg, uintptr_t wp, intptr_t lp) {
     HWND hwnd = static_cast<HWND>(hwnd_ptr);
     if (!hwnd) return false;
@@ -1989,10 +2022,26 @@ bool handle_wnd_msg(void* hwnd_ptr, unsigned int msg, uintptr_t wp, intptr_t lp)
 
     if (msg == WM_MOUSEMOVE) {
         map_mouse(lp, g_mouse_x, g_mouse_y);
+        if (g_hud_press && !(wp & MK_LBUTTON)) { // released outside the window
+            if (g_hud_moved) save_menu_config();
+            g_hud_press = false;
+        }
+        if (g_hud_press) {
+            if (fabsf(g_mouse_x - g_press_x) + fabsf(g_mouse_y - g_press_y) > 6.0f) g_hud_moved = true;
+            if (g_hud_moved) {
+                auto share = [](float at, float room) {
+                    const float v = room > 1.0f ? at / room : 0.0f;
+                    return static_cast<int>((v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v) * 1000.0f + 0.5f);
+                };
+                g_cfg.hud_x = share(g_mouse_x - g_grab_x, g_last_sw - g_hud_rect.w);
+                g_cfg.hud_y = share(g_mouse_y - g_grab_y, g_last_sh - g_hud_rect.h);
+            }
+            return true;
+        }
         return g_menu_open.load();
     }
 
-    // Clicking the [F6] CO-OP launcher pill opens the menu cleanly without clicking through to the game
+    // Clicking the CO-OP launcher pill opens the menu cleanly without clicking through to the game
     if (!g_menu_open.load()) {
         if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP) {
             float mx = 0, my = 0;
@@ -2004,11 +2053,32 @@ bool handle_wnd_msg(void* hwnd_ptr, unsigned int msg, uintptr_t wp, intptr_t lp)
                 }
                 return true;
             }
+            if (msg == WM_LBUTTONDOWN && g_hud_rect.contains(mx, my)) {
+                if (g_min_rect.contains(mx, my)) {
+                    g_cfg.hud_min = true;
+                    save_menu_config();
+                    return true;
+                }
+                g_hud_press = true;
+                g_hud_moved = false;
+                g_press_x = mx;
+                g_press_y = my;
+                g_grab_x = mx - g_hud_rect.x;
+                g_grab_y = my - g_hud_rect.y;
+                return true;
+            }
+            if (msg == WM_LBUTTONUP && g_hud_press) {
+                g_hud_press = false;
+                if (!g_hud_moved && g_cfg.hud_min) g_cfg.hud_min = false; // a plain click restores the panel
+                save_menu_config();
+                return true;
+            }
         }
-        if (msg == WM_KEYDOWN && wp == VK_F6) {
+        if (msg == WM_KEYDOWN && wp == VK_F8 && (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) {
+            if (g_menu_key_prev) return true;
             auto snap = coop::LockstepManager::instance().get_hud_snapshot();
             set_menu_open(true, &snap);
-            g_f6_prev = true;
+            g_menu_key_prev = true;
             return true;
         }
         return false;
@@ -2036,9 +2106,11 @@ bool handle_wnd_msg(void* hwnd_ptr, unsigned int msg, uintptr_t wp, intptr_t lp)
 
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
-            if (wp == VK_ESCAPE || wp == VK_F6) {
+            const bool chord = wp == VK_F8 && (::GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (chord && g_menu_key_prev) return true; // key still held from opening it
+            if (wp == VK_ESCAPE || chord) {
                 set_menu_open(false);
-                g_f6_prev = (wp == VK_F6);
+                g_menu_key_prev = chord;
                 return true;
             }
             if (wp == VK_TAB && g_menu_tab == 0) {

@@ -3,6 +3,7 @@
 #include "diag_capture.h"
 #include "overlay.h"
 #include "place_sync.h"
+#include "local_rng.h"
 #include "approx_math.h"
 #include "smooth_units.h"
 #include "tree_order.h"
@@ -1204,7 +1205,7 @@ LRESULT CALLBACK Detour_GameClassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         if (msg == WM_INPUT && get_real_fg_hwnd() != hwnd) return 0;
         if (should_swallow_alt_ping_msg(msg)) return 0;
     }
-    if (overlay::is_menu_open() && msg == WM_INPUT) {
+    if ((overlay::is_menu_open() || overlay::is_dragging_panel()) && msg == WM_INPUT) {
         return 0;
     }
     if (g_orig_game_class_wndproc) {
@@ -1722,8 +1723,48 @@ int __fastcall Detour_CtrltimerGetMode(void* ct) {
     return g_orig_get_mode(ct);
 }
 
+// adv_interf's second order route (0x13FA0) first raises "ordered by the player" (+0x782) on every soldier it orders. Soldiers
+// decide by it, but the recorded order does not carry it, so only the PC giving the order had it: that soldier then drew
+// extra random numbers and the battle split. Hold it back here, mark the order, and raise it on both PCs when it runs.
+constexpr uint32_t BG_ORDER_MARK = 0x314F4742; // "BGO1", appended to the event
+constexpr size_t   UNIT_VT_SET_ORDERED = 0x5A0;
+using SetOrdered_t = void(__fastcall*)(void*, uint8_t);
+SetOrdered_t       g_orig_set_ordered = nullptr;
+thread_local bool  tl_bg_replay = false;
+
+void __fastcall Detour_SetOrdered(void* soldier, uint8_t on) {
+    if (tl_bg_capture_mode) return;
+    g_orig_set_ordered(soldier, on);
+}
+
+void seh_mark_ordered(void* units) {
+    __try {
+        void** list = *reinterpret_cast<void***>(units);
+        const uint32_t n = *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(units) + 0x0C);
+        for (uint32_t i = 0; i < n && i < 4096; ++i) {
+            if (!list[i]) continue;
+            void** vt = *reinterpret_cast<void***>(list[i]);
+            reinterpret_cast<SetOrdered_t>(vt[UNIT_VT_SET_ORDERED / 8])(list[i], 1);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { LOG_WARN("Could not mark the units of a shared order"); }
+}
+
+void replay_order(ReplayEvent_t replay_fn, const uint8_t* data, uint32_t size) {
+    uint32_t mark = 0;
+    if (size > 8) memcpy(&mark, data + size - 4, 4);
+    tl_bg_replay = mark == BG_ORDER_MARK;
+    replay_fn(g_intereff, data, tl_bg_replay ? size - 4 : size);
+    tl_bg_replay = false;
+}
+
 void __fastcall Detour_CtrltimerRecordEvent(void* ct, const void* data, uint32_t size) {
-    if (tl_capturing_order || tl_bg_capture_mode) {
+    if (tl_bg_capture_mode) {
+        std::vector<uint8_t> ev(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + size);
+        ev.insert(ev.end(), reinterpret_cast<const uint8_t*>(&BG_ORDER_MARK), reinterpret_cast<const uint8_t*>(&BG_ORDER_MARK) + 4);
+        coop::LockstepManager::instance().on_local_order_captured(ev.data(), static_cast<uint32_t>(ev.size()));
+        return;
+    }
+    if (tl_capturing_order) {
         coop::LockstepManager::instance().on_local_order_captured(
             static_cast<const uint8_t*>(data), size);
         return;
@@ -1736,8 +1777,13 @@ void __fastcall Detour_CtrltimerRecordEvent(void* ct, const void* data, uint32_t
     g_orig_record_event(ct, data, size);
 }
 
+// Opening the in-game menu (adv_interf+0x289C0) pauses the battle; this is the address that call returns to.
+constexpr uintptr_t INTERF_MENU_PAUSE_RET = 0x28A21;
+
 void __fastcall Detour_CtrltimerSetPaused(void* ct, uint8_t paused) {
     if (coop::LockstepManager::instance().is_lockstep_active() && !tl_in_lockstep_tick) {
+        // In co-op the menu only opens: one player's menu must not stop the battle for both. The pause key still works.
+        if (g_adv_interf && reinterpret_cast<uintptr_t>(_ReturnAddress()) == g_adv_interf + INTERF_MENU_PAUSE_RET) return;
         uint8_t cur = *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(ct) + 0x298);
         if (cur != (paused ? 1 : 0)) {
             LOG_INFO("Local pause change (%u -> %u) forwarded to lockstep bridge", cur, paused);
@@ -1790,6 +1836,7 @@ int __fastcall Detour_TacticsIssueOrder(void* tac, void* ord, void* units, void*
         // Suppress immediate local execution during 0x13FA0 capture; 0x14520 runs right after!
         return 0;
     }
+    if (tl_bg_replay && units) seh_mark_ordered(units);
     return g_orig_tactics_issue(tac, ord, units, mods, f1, f2);
 }
 
@@ -1829,6 +1876,13 @@ void __fastcall Detour_ThreadPoolInit(void* pool, uint32_t num_threads) {
     if (g_is_tacgame.load() && coop::LockstepManager::instance().get_hud_snapshot().bridge_connected) {
         if (HMODULE h_physic = GetModuleHandleA("adv_physic.codelib")) {
             apply_physic_ptrhash_patches(reinterpret_cast<uintptr_t>(h_physic));
+            for (const uintptr_t t : rva::PHYSIC_SET_ORDERED_VTABLES) {
+                auto* unit_vt = reinterpret_cast<uintptr_t*>(reinterpret_cast<uintptr_t>(h_physic) + t);
+                if (unit_vt[UNIT_VT_SET_ORDERED / 8] == reinterpret_cast<uintptr_t>(h_physic) + rva::PHYSIC_SET_ORDERED)
+                    hook::swap_vtable_slot(unit_vt, UNIT_VT_SET_ORDERED, reinterpret_cast<void*>(&Detour_SetOrdered),
+                                           reinterpret_cast<void**>(&g_orig_set_ordered), true);
+                else LOG_WARN("Unit order flag not found at adv_physic+0x%zX: some orders may desync", t);
+            }
             tree_order::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("basic_physic.codelib")));
             smoke_sync::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("adv_render.codelib")));
             shared_camera::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("basic_render.codelib")), reinterpret_cast<uintptr_t>(GetModuleHandleA("adv_render.codelib")),
@@ -2382,7 +2436,7 @@ void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
                                  g_pending_turn.turn_id);
                     }
                 } else {
-                    replay_fn(g_intereff, ev.data(), static_cast<uint32_t>(ev.size()));
+                    replay_order(replay_fn, ev.data(), static_cast<uint32_t>(ev.size()));
                 }
             }
         }
@@ -2653,11 +2707,17 @@ void __fastcall Detour_MapeffTick(void* mapeff, float dt) {
     orig(mapeff, dt);
 }
 
+void* battle_objman() {
+    void* ct = g_ctrltimer;
+    return ct ? *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(ct) + 0x60) : nullptr;
+}
+
 void __fastcall Detour_InputTick(void* inp, float dt) {
     if (g_outer_lockstep_armed.load()) {
         dt = g_real_render_dt.load();
     }
     auto orig = reinterpret_cast<FloatTick_t>(g_hk_input_tick.trampoline);
+    local_rng::Scope guard(battle_objman(), g_outer_lockstep_armed.load() && !tl_in_lockstep_tick, false, "input");
     orig(inp, dt);
 }
 
@@ -2849,7 +2909,13 @@ void __fastcall Detour_InterfUpdate(void* intereff, float dt) {
     // lockstep turns — never on render-only wait frames or paused turns!
     uint8_t* dig_active = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(intereff) + 0x1009);
     uint8_t saved_dig = *dig_active;
-    bool mask_dig = g_outer_lockstep_armed.load() && (!tl_frame_had_turn || g_pending_turn.paused);
+    // +0x1009 also means "deployment is on" for the whole interface (place/order mode, cursor, dragging), so hide it only
+    // while the digging step can run (+0x100A, or +0xEF4 == 3 which sets it later in the same update). Hiding it on every wait frame during
+    // deployment kept switching the interface out of placement mode.
+    const bool digging = *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(intereff) + 0x100A) != 0 ||
+                         *reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(intereff) + 0xEF4) == 3;
+    const bool no_turn = g_outer_lockstep_armed.load() && (!tl_frame_had_turn || g_pending_turn.paused);
+    const bool mask_dig = digging && no_turn;
     if (mask_dig && saved_dig) {
         *dig_active = 0;
     }
@@ -2866,12 +2932,15 @@ void __fastcall Detour_InterfUpdate(void* intereff, float dt) {
             }
         }
     };
-    if (!mask_dig && saved_dig && g_outer_lockstep_armed.load()) {
+    if (!no_turn && saved_dig && g_outer_lockstep_armed.load()) {
         uint8_t* f100a = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(intereff) + 0x100A);
         if (*f100a) wait_sub210();
     }
-    orig(intereff, dt);
-    if (!mask_dig && g_outer_lockstep_armed.load() && (*dig_active || saved_dig)) {
+    {
+        local_rng::Scope guard(battle_objman(), g_outer_lockstep_armed.load(), !no_turn, "interface");
+        orig(intereff, dt);
+    }
+    if (!no_turn && g_outer_lockstep_armed.load() && (*dig_active || saved_dig)) {
         wait_sub210();
     }
     if (mask_dig && saved_dig) {
@@ -2883,7 +2952,13 @@ void __fastcall Detour_InterfUpdate(void* intereff, float dt) {
     if (g_adv_interf && (g_outer_lockstep_armed.load() || g_sp_fallback_permanent.load())) {
         using UpdateAudioFade_t = void(__fastcall*)(void*);
         auto update_fade = reinterpret_cast<UpdateAudioFade_t>(g_adv_interf + rva::INTERF_UPDATE_AUDIO_FADE);
+        // The game mutes 3D sound while the in-game menu (+0x1005) is open, assuming the battle is paused. In co-op it can
+        // keep running behind the menu, so let only pause, map and phase decide.
+        uint8_t* menu_open = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(intereff) + 0x1005);
+        const uint8_t saved_menu = *menu_open;
+        if (g_outer_lockstep_armed.load()) *menu_open = 0;
         update_fade(intereff);
+        *menu_open = saved_menu;
     }
     // Sample live camera, tactical map, selected/claimed units, and ping hotkeys on the main thread
     update_diegetic_coop_scene(intereff, g_game_hwnd.load());
@@ -2968,9 +3043,16 @@ BOOL WINAPI Detour_ShellCreateProcessA(
         }
     }
 
-    return g_orig_CreateProcessA(lpApplicationName, lpCommandLine, lpProcessAttributes, lpThreadAttributes,
-                                 bInheritHandles, dwCreationFlags, lpEnvironment, lpCurrentDirectory,
-                                 lpStartupInfo, lpProcessInformation);
+    const BOOL launched = g_orig_CreateProcessA(lpApplicationName, lpCommandLine, lpProcessAttributes, lpThreadAttributes,
+                                                bInheritHandles, dwCreationFlags, lpEnvironment, lpCurrentDirectory,
+                                                lpStartupInfo, lpProcessInformation);
+    // Battle over, menu starting: the bridge pipe takes one client, and this process can need a long time to close
+    // (38 s seen), during which the menu could not connect and pressing Host only started useless extra bridges.
+    if (launched && g_is_tacgame.load() && cmd_lower.find("opgame") != std::string::npos) {
+        coop::LockstepManager::instance().release_bridge();
+        LOG_INFO("Battle finished: co-op connection handed back to the menu");
+    }
+    return launched;
 }
 
 bool hook_iat_createprocess(HMODULE mod) {

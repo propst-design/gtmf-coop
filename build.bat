@@ -29,6 +29,7 @@ cl /nologo /std:c++17 /O2 /MD /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /LD ^
    src\mod\plugin_host.cpp ^
    src\mod\diag_capture.cpp ^
    src\mod\place_sync.cpp ^
+   src\mod\local_rng.cpp ^
    src\mod\smooth_units.cpp ^
    src\mod\clean_memory.cpp ^
    src\mod\tree_order.cpp ^

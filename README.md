@@ -13,7 +13,7 @@ Zero vanilla game files are permanently modified. Single-Player works completely
 
 ## Install (Ready-to-Play Release)
 
-1. Download **`gtmf-coop-v0.4.7.zip`** from the [Releases](../../releases) page.
+1. Download **`gtmf-coop-v0.4.8.zip`** from the [Releases](../../releases) page.
 2. Extract its contents directly into your **`Graviteam Tactics Mius-Front`** game folder (the folder containing `starter_x64.exe`).
 3. Click **Play** in Steam as normal!
 
@@ -28,13 +28,13 @@ No batch scripts required — launch straight from Steam!
 - **Networking**: Forward **TCP port `27055`** on the Host's router, **or** connect both PCs via **Tailscale / ZeroTier / Radmin VPN**.
 - **Host**:
   1. Launch **Graviteam Tactics: Mius-Front** from Steam.
-  2. Click **`[F6] CO-OP MENU`** (top-left) or press **`F6`**.
+  2. Click **`CO-OP MENU`** (top-left) or press **`Ctrl+F8`**.
   3. Set your **Player Name** and **Delay** (`2` for LAN, `4` for WAN), then click **`HOST CO-OP`**.
   4. Start any **Quick Battle (Skirmish)** or play your **Campaign** operational turn and enter a tactical battle — your partner automatically receives the synced battle package and joins in lockstep!
   5. When the tactical battle finishes, Host returns cleanly to the Campaign operational map with full battle results preserved.
 - **Client**:
   1. Launch **Graviteam Tactics: Mius-Front** from Steam.
-  2. Click **`[F6] CO-OP MENU`** or press **`F6`**.
+  2. Click **`CO-OP MENU`** or press **`Ctrl+F8`**.
   3. Enter (or click **`PASTE IP`** for) the Host's IP address, choose matching **Delay**, and click **`JOIN CO-OP`**.
   4. Wait on the menu — as soon as the Host starts a battle, your game automatically receives the battle and launches into tactical combat in sync!
 
@@ -47,11 +47,9 @@ No batch scripts required — launch straight from Steam!
 
 | Key | Action |
 |---|---|
-| **`F6`** | Open / Close the **In-Game Co-op Control Menu** (`SESSION`, `PRE-BATTLE`, `BATTLE`, `MARKERS & HUD`). |
-| **`F8`** | Toggle **Deploy Ready** during deployment (or click native Start Battle / menu button). Battle starts synchronously once both players are ready and their squads match. |
-| **`F9`** | Show / Hide the Co-op HUD overlay (hidden automatically in offline Single-Player). |
-| **`F10`** | Toggle **Co-op Pause** (native game Pause / `Enter` / `F11` also syncs automatically). |
-| **`Ctrl + F10`** | Cycle **Co-op Game Speed** (`0.5x` / `1.0x` / `2.0x`). Native `+`/`-` speed controls also sync. |
+| **`Ctrl + F8`** | Open / Close the **In-Game Co-op Control Menu** (`SESSION`, `PRE-BATTLE`, `BATTLE`, `MARKERS & HUD`). |
+| **`Enter`** | Finish deployment (the game's own key or button) = **Deploy Ready**. Battle starts synchronously once both players are ready and their squads match. |
+| **Game pause / speed keys** | The game's own pause (`Enter`) and speed (`F11`) controls apply to both players. |
 | **`Alt + Left Click`** | Drop a **MOVE / LOOK** tactical ping (cyan) visible in both 3D view & 2D tactical map (`M`), with off-screen directional arrow. |
 | **`Alt + Right Click`** | Drop an **ENEMY / ALERT** tactical ping (red-amber) visible on both screens. |
 | **`Alt + Middle Click` / `Alt + E`** | Drop a **DEFEND / SUPPORT** tactical ping (emerald) visible on both screens. |
@@ -92,7 +90,7 @@ Outputs `dinput8.dll` and `gtmf_coop_bridge.exe` into `gtmf_coop\build\` and cop
 
 ## Configuration (`gtmf_coop.ini`)
 
-Automatically managed by the in-game `F6` menu (stored in the game root next to `gtmf_coop_bridge.exe`):
+Automatically managed by the in-game co-op menu (stored in the game root next to `gtmf_coop_bridge.exe`):
 - `[coop]`: `host_ip`, `port` (default `27055`), `player_name`, `step_ms` (`50`), `input_delay` (`2` LAN / `4` WAN), `slot` (`0`).
 - `[ui]`: `show_peer_view`, `show_pings`, `show_unit_markers`, `show_claims`, `compact_hud`.
 

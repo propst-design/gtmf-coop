@@ -94,6 +94,7 @@ public:
 
     void init(int slot, bool is_tacgame);
     void shutdown();
+    void release_bridge(); // the battle hands the bridge pipe back to the menu process
 
     bool is_lockstep_active() const { return m_lockstep_active.load(); }
     bool has_lockstep_ever_activated() const { return m_lockstep_ever_activated.load(); }
