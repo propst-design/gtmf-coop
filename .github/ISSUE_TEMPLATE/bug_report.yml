@@ -9,7 +9,7 @@ body:
         Thanks for reporting! Please check [Known Issues](https://github.com/propst-design/gtmf-coop#known-issues) first.
 
         **This page is public.** `desync_report_slot0.txt` and `desync_report_slot1.txt` hold no player names or IP addresses.
-        Other files can: `mod_slot*.log` can hold player names and **the host's IP address**, `bridge_slot*.log` holds player names, and `gtmf_coop.ini` holds both.
+        Other files can: `mod_slot*.log` can hold player names and, in v0.4.8 and older, **the host's IP address**, `bridge_slot*.log` holds player names, and `gtmf_coop.ini` holds both.
         Game logs can hold your profile name. Please remove those details before posting, and do not post crash dumps (`.dmp`) or report `.zip` files here.
   - type: dropdown
     id: kind

@@ -248,7 +248,10 @@ void spawn_coop_bridge_from_menu(bool as_host) {
         g_spawned_bridge_pid = pi.dwProcessId;
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
-        LOG_INFO("In-game menu spawned %s bridge (PID=%lu): %s", as_host ? "HOST" : "CLIENT", g_spawned_bridge_pid, cmd);
+        // Never log cmd itself: it holds the host's address, and players post these logs publicly.
+        LOG_INFO("In-game menu spawned %s bridge (PID=%lu): port=%d slot=%d name='%s' delay=%d%s%s",
+                 as_host ? "HOST" : "CLIENT", g_spawned_bridge_pid, port, slot, name.c_str(), g_cfg.input_delay,
+                 wp_arg.c_str(), as_host ? "" : " (host address not logged)");
         char msg[128];
         if (as_host) snprintf(msg, sizeof(msg), "HOSTING CO-OP ON TCP %d (WAITING FOR PARTNER)", port);
         else         snprintf(msg, sizeof(msg), "CONNECTING TO %s:%d...", ip.c_str(), port);

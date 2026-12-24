@@ -118,7 +118,7 @@ Automatically managed by the in-game co-op menu (stored in the game root next to
 
 ## Troubleshooting & Clean Uninstall
 
-- **Logs**: Written to `gtmf_coop\logs\` (`bridge_slot*.log`, `mod_slot*.log`). **Before posting them publicly:** both can contain player names, and the joiner's `mod_slot*.log` can contain the host's IP address. `gtmf_coop.ini` holds both too. The desync reports contain neither.
+- **Logs**: Written to `gtmf_coop\logs\` (`bridge_slot*.log`, `mod_slot*.log`). **Before posting them publicly:** both can contain player names, and in v0.4.8 and older the joiner's `mod_slot*.log` can contain the host's IP address. `gtmf_coop.ini` holds both too. The desync reports contain neither.
 - **Single-Player**: Launch the game normally through Steam without clicking Host/Join. The mod stays dormant, preserves full native multithreading, and keeps the HUD hidden.
 - **Plugin Host ABI v1**: Exposes a generic runtime C ABI (`gtmf_coop_get_plugin_api`) so independent gameplay mods can optionally share engine hooks and sync custom events over lockstep without interfering with Co-op.
 - **Clean Uninstall**: Run **`uninstall_coop.bat`** (or `gtmf_coop\uninstall.bat`) or simply delete `dinput8.dll`, `gtmf_coop_bridge.exe`, and `gtmf_coop.ini` from your game folder.
