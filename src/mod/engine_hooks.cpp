@@ -168,6 +168,37 @@ void remove_physic_ptrhash_patches() {
     }
 }
 
+// While a battle loads, adv_game+0x14C98F restores a saved squad layout (config\\tacplc_image.cfgpack) and skips automatic
+// placement if that works. The file is left over from an earlier battle and only the opgame menu clears it, so one PC can
+// have it and the other not. Co-op always places automatically: `call [rdx+0x290]` -> `xor eax,eax` ("nothing restored").
+// The layout sent at battle start goes through another call site and is not affected.
+constexpr uintptr_t GAME_SAVED_LAYOUT_CALL = 0x14C98F;
+const uint8_t SAVED_LAYOUT_CALL[8]    = { 0xFF,0x92,0x90,0x02,0x00,0x00, 0x84,0xC0 };
+const uint8_t SAVED_LAYOUT_SKIPPED[8] = { 0x31,0xC0,0x90,0x90,0x90,0x90, 0x84,0xC0 };
+uint8_t* g_saved_layout_patch = nullptr;
+
+bool swap_code(uint8_t* dst, const uint8_t (&from)[8], const uint8_t (&to)[8]) {
+    DWORD old_prot = 0;
+    if (memcmp(dst, from, 8) != 0 || !VirtualProtect(dst, 8, PAGE_EXECUTE_READWRITE, &old_prot)) return false;
+    memcpy(dst, to, 8);
+    VirtualProtect(dst, 8, old_prot, &old_prot);
+    FlushInstructionCache(GetCurrentProcess(), dst, 8);
+    return true;
+}
+
+void ignore_saved_layout() {
+    HMODULE game = GetModuleHandleA("adv_game.codelib");
+    if (g_saved_layout_patch || !game) return;
+    uint8_t* dst = reinterpret_cast<uint8_t*>(game) + GAME_SAVED_LAYOUT_CALL;
+    if (swap_code(dst, SAVED_LAYOUT_CALL, SAVED_LAYOUT_SKIPPED)) g_saved_layout_patch = dst;
+    LOG_INFO("Leftover squad layouts are ignored in co-op: %s", g_saved_layout_patch ? "on" : "OFF (byte mismatch)");
+}
+
+void restore_saved_layout() {
+    if (g_saved_layout_patch) swap_code(g_saved_layout_patch, SAVED_LAYOUT_SKIPPED, SAVED_LAYOUT_CALL);
+    g_saved_layout_patch = nullptr;
+}
+
 // Inline hooks
 hook::InlineHook g_hk_threadpool_init;
 hook::InlineHook g_hk_set_seed;
@@ -973,6 +1004,7 @@ GetForegroundWindow_t g_orig_GetForegroundWindow = nullptr;
 GetForegroundWindow_t g_orig_MainGetFocus        = nullptr;
 std::atomic<HWND> g_game_hwnd{nullptr};
 std::atomic<bool> g_is_coop_env{false};
+constexpr char COOP_LAUNCH_ENV[] = "GTMF_COOP_LAUNCH"; // set by the menu process for the battle it starts
 
 bool is_coop_keepalive_active() {
     return g_is_coop_env.load() || coop::LockstepManager::instance().get_hud_snapshot().bridge_connected;
@@ -1449,6 +1481,7 @@ using Sleep_t = void(WINAPI*)(DWORD);
 Sleep_t g_orig_AdvGameSleep = nullptr;
 
 using MsvcpQpc_t = int64_t(__cdecl*)();
+constexpr uintptr_t GAME_PATH_STOP_WAIT_RET = 0x163D73;
 MsvcpQpc_t g_orig_AdvGameMsvcpQpc = nullptr;
 MsvcpQpc_t g_orig_AdvPhysicMsvcpQpc = nullptr;
 MsvcpQpc_t g_orig_BasicGameMsvcpQpc = nullptr;
@@ -1476,6 +1509,12 @@ int64_t __cdecl Detour_DeterministicMsvcpQpc(MsvcpQpc_t orig_fn) {
 }
 
 int64_t __cdecl Detour_AdvGameMsvcpQpc() {
+    // Ending a battle: the main thread waits here (sleep_for loop, adv_game+0x163C90) until the path thread has stopped.
+    // Turns no longer advance by then, so on simulation time this wait would never end and the game froze.
+    if (g_adv_game && reinterpret_cast<uintptr_t>(_ReturnAddress()) == g_adv_game + GAME_PATH_STOP_WAIT_RET && g_orig_AdvGameMsvcpQpc) {
+        if (g_orig_AdvGameSleep) g_orig_AdvGameSleep(1);
+        return g_orig_AdvGameMsvcpQpc();
+    }
     return Detour_DeterministicMsvcpQpc(g_orig_AdvGameMsvcpQpc);
 }
 
@@ -1772,11 +1811,19 @@ void ensure_tactics_vt_hooked(void* intereff) {
 
 void __fastcall Detour_ThreadPoolInit(void* pool, uint32_t num_threads) {
     auto orig = reinterpret_cast<ThreadPoolInit_t>(g_hk_threadpool_init.trampoline);
-    // If launched via Co-op launcher (GTMF_COOP_SLOT set), give bridge pipe up to 1.5s to finish attaching
-    if (g_is_tacgame.load() && g_is_coop_env.load() &&
+    // Launched as a co-op battle (by the menu with a bridge running, or by the bridge): every sync fix is installed below,
+    // so wait for the bridge pipe instead of mistaking the battle for single-player.
+    const bool coop_launch = g_is_coop_env.load() || GetEnvironmentVariableA(COOP_LAUNCH_ENV, nullptr, 0) > 0;
+    if (g_is_tacgame.load() && coop_launch &&
         !coop::LockstepManager::instance().get_hud_snapshot().bridge_connected) {
-        for (int w = 0; w < 60 && !coop::LockstepManager::instance().get_hud_snapshot().bridge_connected; ++w) {
-            Sleep(25);
+        const uint64_t t0 = GetTickCount64();
+        while (!coop::LockstepManager::instance().get_hud_snapshot().bridge_connected && GetTickCount64() - t0 < 6000) {
+            Sleep(10);
+        }
+        if (coop::LockstepManager::instance().get_hud_snapshot().bridge_connected) {
+            LOG_INFO("Waited %llu ms for the co-op bridge before loading the battle", GetTickCount64() - t0);
+        } else {
+            LOG_ERROR("Co-op launch, but no bridge within 6 s: loading as single-player, a co-op battle would NOT stay in sync");
         }
     }
     if (g_is_tacgame.load() && coop::LockstepManager::instance().get_hud_snapshot().bridge_connected) {
@@ -1789,7 +1836,7 @@ void __fastcall Detour_ThreadPoolInit(void* pool, uint32_t num_threads) {
             aircraft_order::install(reinterpret_cast<uintptr_t>(h_physic));
             track_belt::install(reinterpret_cast<uintptr_t>(h_physic));
         }
-        approx_math::apply(); clean_memory::install();
+        approx_math::apply(); clean_memory::install(); ignore_saved_layout();
         LOG_INFO("ThreadPoolInit intercepted: requested=%u -> forcing 1 thread for Co-op determinism", num_threads);
         orig(pool, 1);
     } else {
@@ -2895,6 +2942,9 @@ BOOL WINAPI Detour_ShellCreateProcessA(
     if (cmd_lower.find("tacgame") != std::string::npos) {
         auto& ls = coop::LockstepManager::instance();
         auto snap = ls.get_hud_snapshot();
+        // The battle inherits this and waits for the bridge pipe while it loads; without it, the pipe often connected
+        // a few ms after ThreadPoolInit and the battle ran without any sync fixes (see Detour_ThreadPoolInit).
+        SetEnvironmentVariableA(COOP_LAUNCH_ENV, snap.bridge_connected ? "1" : nullptr);
         if (snap.bridge_connected && snap.peer_connected && snap.is_host) {
             if (!ls.is_prebattle_cleared()) {
                 {
@@ -3057,7 +3107,7 @@ bool install_all_hooks(bool& out_is_tacgame) {
                                    reinterpret_cast<uintptr_t>(h_physic));
             aircraft_order::install(reinterpret_cast<uintptr_t>(h_physic));
             track_belt::install(reinterpret_cast<uintptr_t>(h_physic));
-            approx_math::apply(); clean_memory::install();
+            approx_math::apply(); clean_memory::install(); ignore_saved_layout();
         }
         hook_iat_entry(h_physic, "KERNEL32.dll", "GetTickCount",
                        reinterpret_cast<void*>(&Detour_AdvPhysicGetTickCount),
@@ -3234,6 +3284,7 @@ void remove_all_hooks() {
         *reinterpret_cast<uint8_t*>(ts + 0x04)  = 0;
     }
     remove_physic_ptrhash_patches();
+    restore_saved_layout();
     tree_order::remove();
     smoke_sync::remove();
     aircraft_order::remove();
