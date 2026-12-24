@@ -6,7 +6,7 @@
 namespace gtmf::proto {
 
 constexpr uint32_t MAGIC = 0x47544D50; // "GTMP"
-constexpr uint16_t PROTOCOL_VERSION = 14;
+constexpr uint16_t PROTOCOL_VERSION = 15;
 constexpr uint16_t DEFAULT_PORT = 27055;
 
 // Lockstep defaults: 50 ms sim step (20 Hz), 4-turn input delay (200 ms, WAN-ready)
@@ -266,6 +266,23 @@ enum PreBattleActionKind : uint8_t {
     PB_ACT_CLEAR_REVIEW   = 6,  // Clear review_requested banner
 };
 
+// Protocol v15: what each mod contains, so equal names with different files and DLL mods are caught.
+constexpr size_t MAX_MOD_PRINTS = 24;
+struct ModPrint {
+    char     name[43];
+    uint8_t  dll;       // 1 = DLL mod, 0 = addon
+    uint32_t hash;
+};
+struct ModContentPayload {
+    uint8_t  ready;     // 0 while files are still being read
+    uint8_t  count;
+    uint8_t  reserved[2];
+    uint32_t total;     // covers every mod, even past MAX_MOD_PRINTS
+    ModPrint items[MAX_MOD_PRINTS];
+};
+
+enum ModsState : uint8_t { MODS_MATCH = 0, MODS_DIFFER = 1, MODS_CHECKING = 2 };
+
 struct PreBattlePeerInfo {
     uint16_t       version;
     uint8_t        role;            // 0 = Host, 1 = Client
@@ -273,7 +290,9 @@ struct PreBattlePeerInfo {
     uint32_t       mods_crc32;      // CRC32 of ordered user addons (priority >= 5; ignores DLCs)
     SimOptsPayload sim_opts;
     char           mods_summary[256];
+    ModContentPayload content;      // Protocol v15
 };
+constexpr size_t PREBATTLE_PEER_V14_SIZE = sizeof(PreBattlePeerInfo) - sizeof(ModContentPayload);
 
 struct PreBattleStatePayload {
     uint8_t        peer_received;       // 1 once peer PreBattlePeerInfo arrived
@@ -283,7 +302,7 @@ struct PreBattleStatePayload {
     uint8_t        local_backup_active; // 1 if local .coop_backup is active and will auto-restore after battle
     uint8_t        all_green;           // 1 if version + user mods + all sim opts match identically
     uint8_t        sim_diff_count;      // 0..SIM_OPT_COUNT
-    uint8_t        reserved;
+    uint8_t        mods_state;          // ModsState
     uint16_t       host_version;
     uint16_t       client_version;
     uint32_t       host_mods_crc;
@@ -292,6 +311,7 @@ struct PreBattleStatePayload {
     SimOptsPayload client_opts;
     char           host_mods_summary[256];
     char           client_mods_summary[256];
+    char           mods_diff[160];      // which mods differ, empty when none do
 };
 
 struct PreBattleActionPayload {

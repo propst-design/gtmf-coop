@@ -6,6 +6,7 @@
 
 #include "../common/protocol.h"
 #include "../common/azcf_opts.h"
+#include "../common/mod_content.h"
 #include "../common/log.h"
 
 #include <cstdio>
@@ -82,6 +83,9 @@ public:
     std::atomic<uint64_t> last_peer_rx_ms{0};
     uint32_t local_paths_crc = 0;
     std::string local_mods_summary = "VANILLA";
+    std::vector<std::string> local_addons;      // load order, folder names
+    ModContentPayload        local_content{};   // filled by content_loop
+    std::atomic<bool>        content_pending{true};
     std::string local_user_opts_path;
     std::string client_patched_opts_path;
     SimOptsPayload local_sim_opts{};
@@ -103,7 +107,9 @@ public:
         return !path.empty() && GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES;
     }
 
-    static void read_mods_from_paths_cfgpack(const char* path, std::string& out_summary, uint32_t& out_crc) {
+    static void read_mods_from_paths_cfgpack(const char* path, std::string& out_summary, uint32_t& out_crc,
+                                             std::vector<std::string>& out_names) {
+        out_names.clear();
         out_summary = "VANILLA";
         out_crc = crc32_compute("VANILLA", 7);
         std::ifstream f(path, std::ios::binary | std::ios::ate);
@@ -113,7 +119,7 @@ public:
         f.seekg(0);
         std::vector<uint8_t> buf(sz);
         f.read(reinterpret_cast<char*>(buf.data()), sz);
-        gtmf::azcf::read_user_addons_from_paths(buf.data(), buf.size(), out_summary, out_crc);
+        gtmf::azcf::read_user_addons_from_paths(buf.data(), buf.size(), out_summary, out_crc, &out_names);
     }
 
     bool restore_user_opts_backup_if_present(const char* reason) {
@@ -132,12 +138,65 @@ public:
     }
 
     void refresh_local_prebattle_locked() {
-        read_mods_from_paths_cfgpack("data\\paths.cfgpack", local_mods_summary, local_paths_crc);
+        read_mods_from_paths_cfgpack("data\\paths.cfgpack", local_mods_summary, local_paths_crc, local_addons);
+        content_pending.store(true);
         local_user_opts_path = resolve_user_opts_path();
         local_sim_opts = read_sim_opts_from_cfgpack(local_user_opts_path);
         if (is_host) {
             host_sim_opts = local_sim_opts;
             has_host_sim_opts = (local_sim_opts.valid_mask != 0);
+        }
+    }
+
+    // Reads mod files off the network threads: addons can be over 1 GB. Unchanged files are cached.
+    void content_loop() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        gtmf::content::Cache cache;
+        uint64_t t0 = 0; // spans passes restarted because the mod list was re-read
+        while (running.load()) {
+            if (!content_pending.exchange(false)) {
+                Sleep(100);
+                continue;
+            }
+            std::vector<std::string> addons;
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                addons = local_addons;
+            }
+            if (t0 == 0) t0 = GetTickCount64();
+            std::vector<gtmf::content::Item> items;
+            ModContentPayload next{};
+            try {
+                if (!gtmf::content::collect(".", addons, cache, running, items)) return;
+            } catch (const std::exception& e) {
+                LOG_ERROR("Could not read mod files: %s", e.what());
+            }
+            gtmf::content::to_wire(items, next);
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                if (content_pending.load()) continue; // the mod list changed meanwhile
+                const uint64_t took = GetTickCount64() - t0;
+                t0 = 0;
+                if (memcmp(&next, &local_content, sizeof(next)) == 0) continue;
+                const bool had = local_content.ready != 0;
+                local_content = next;
+                if (had) {
+                    local_pb_agreed = false;
+                    peer_prebattle.agreed = 0;
+                }
+                std::string list;
+                for (const auto& it : items) {
+                    char h[16];
+                    snprintf(h, sizeof(h), "=%08X ", it.hash);
+                    list += it.name + h;
+                }
+                LOG_INFO("Mod files read in %llu ms (0x%08X): %s", static_cast<unsigned long long>(took),
+                         next.total, list.empty() ? "none" : list.c_str());
+                send_prebattle_sync_to_peer_locked();
+                if (peer_prebattle_received) update_warn_flags_from_prebattle_locked();
+                push_prebattle_state_locked();
+            }
+            push_status_to_mod();
         }
     }
 
@@ -148,6 +207,7 @@ public:
         info.agreed = local_pb_agreed ? 1 : 0;
         info.mods_crc32 = local_paths_crc;
         info.sim_opts = local_sim_opts;
+        info.content = local_content;
         strncpy_s(info.mods_summary, local_mods_summary.c_str(), _TRUNCATE);
         return info;
     }
@@ -198,7 +258,17 @@ public:
                 }
             }
             bool ver_ok  = (st.host_version == st.client_version);
-            bool mods_ok = (st.host_mods_crc == st.client_mods_crc);
+            const ModContentPayload& hc = is_host ? local_content : peer_prebattle.content;
+            const ModContentPayload& cc = is_host ? peer_prebattle.content : local_content;
+            std::string why = gtmf::content::describe_diff(hc, cc);
+            if (st.host_mods_crc != st.client_mods_crc || !why.empty()) {
+                st.mods_state = MODS_DIFFER;
+                if (why.empty()) why = "THE ADDON LIST OR ITS ORDER DIFFERS";
+                strncpy_s(st.mods_diff, why.c_str(), _TRUNCATE);
+            } else if (!hc.ready || !cc.ready) {
+                st.mods_state = MODS_CHECKING;
+            }
+            bool mods_ok = (st.mods_state == MODS_MATCH);
             st.sim_diff_count = diffs;
             st.all_green = (ver_ok && mods_ok && diffs == 0) ? 1 : 0;
         }
@@ -210,7 +280,7 @@ public:
         if (peer_prebattle_received) {
             auto st = build_prebattle_state_locked();
             if (st.host_version != st.client_version) wf |= WARN_VERSION_MISMATCH;
-            if (st.host_mods_crc != st.client_mods_crc) wf |= WARN_MODS_MISMATCH;
+            if (st.mods_state == MODS_DIFFER) wf |= WARN_MODS_MISMATCH;
             if (st.sim_diff_count > 0) wf |= WARN_SIM_OPTS_MISMATCH;
         }
         if (battle_session_aborted) {
@@ -1203,14 +1273,15 @@ public:
             break;
         }
         case MsgType::PreBattleSync: {
-            if (len < sizeof(PreBattlePeerInfo)) break;
+            if (len < PREBATTLE_PEER_V14_SIZE) break; // older versions send no mod contents
             PreBattlePeerInfo incoming{};
-            memcpy(&incoming, data, sizeof(incoming));
+            memcpy(&incoming, data, (std::min)(len, sizeof(incoming)));
             {
                 std::lock_guard<std::mutex> lk(mtx);
                 bool settings_changed = !peer_prebattle_received ||
                     peer_prebattle.version != incoming.version ||
                     peer_prebattle.mods_crc32 != incoming.mods_crc32 ||
+                    (peer_prebattle.content.ready && peer_prebattle.content.total != incoming.content.total) ||
                     memcmp(&peer_prebattle.sim_opts, &incoming.sim_opts, sizeof(SimOptsPayload)) != 0;
                 peer_prebattle = incoming;
                 peer_prebattle_received = true;
@@ -1234,6 +1305,7 @@ public:
                 update_warn_flags_from_prebattle_locked();
                 LOG_INFO("Received PreBattleSync from peer (ver=%u, mods='%s', diffs=%u, green=%u, peer_agreed=%u)",
                          incoming.version, incoming.mods_summary, st.sim_diff_count, st.all_green, incoming.agreed);
+                if (st.mods_diff[0]) LOG_WARN("MOD MISMATCH: %s", st.mods_diff);
                 push_prebattle_state_locked();
             }
             push_status_to_mod();
@@ -1766,7 +1838,7 @@ int main(int argc, char** argv) {
     if (b.slot == 0 && !Bridge::is_process_running("starter_x64.exe")) {
         b.restore_user_opts_backup_if_present("crash recovery on startup");
     }
-    Bridge::read_mods_from_paths_cfgpack("data\\paths.cfgpack", b.local_mods_summary, b.local_paths_crc);
+    Bridge::read_mods_from_paths_cfgpack("data\\paths.cfgpack", b.local_mods_summary, b.local_paths_crc, b.local_addons);
     b.local_sim_opts = Bridge::read_sim_opts_from_cfgpack(b.local_user_opts_path);
     LOG_INFO("Bridge started (role=%s, slot=%d, port=%u, step=%u, delay=%u, mods='%s' (0x%08X), auto_exit=%d, grace=%ums)",
              b.is_host ? "HOST" : "CLIENT", b.slot, b.port, b.step_ms, b.input_delay,
@@ -1784,6 +1856,7 @@ int main(int argc, char** argv) {
     std::thread t_tcp(&Bridge::tcp_loop, &b);
     std::thread t_pipe(&Bridge::pipe_loop, &b);
     std::thread t_pace(&Bridge::lockstep_pacing_loop, &b);
+    std::thread t_content(&Bridge::content_loop, &b);
     std::thread t_watch;
     if (b.auto_exit_when_no_game) {
         t_watch = std::thread(&Bridge::watchdog_loop, &b);
@@ -1865,6 +1938,7 @@ int main(int argc, char** argv) {
     t_stdin.detach();
     t_tcp.detach();
     t_pipe.detach();
+    if (t_content.joinable()) t_content.join();
     t_pace.detach();
     if (t_watch.joinable()) t_watch.detach();
     gtmf::log::shutdown();

@@ -18,6 +18,11 @@ if errorlevel 1 exit /b 1
 build\approx_test.exe
 if errorlevel 1 exit /b 1
 
+cl /nologo /std:c++17 /O2 /MD /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /Fo:build\ /Fe:build\mod_content_test.exe tests\mod_content_test.cpp
+if errorlevel 1 exit /b 1
+build\mod_content_test.exe
+if errorlevel 1 exit /b 1
+
 echo [1/2] Compiling dinput8.dll (GTMF Co-op Mod)...
 cl /nologo /std:c++17 /O2 /MD /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /LD ^
    /Fo:build\ /Fe:build\dinput8.dll ^

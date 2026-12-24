@@ -1297,7 +1297,8 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
         bool has_pb = ls.get_prebattle_state(pb);
         bool linked = snap.bridge_connected && snap.peer_connected && has_pb && pb.peer_received != 0;
         bool ver_ok  = linked && (pb.host_version == pb.client_version);
-        bool mods_ok = linked && (pb.host_mods_crc == pb.client_mods_crc);
+        bool mods_ok = linked && (pb.mods_state == proto::MODS_MATCH);
+        bool mods_checking = linked && (pb.mods_state == proto::MODS_CHECKING);
         bool all_green = linked && (pb.all_green != 0);
         bool both_agreed = linked && (pb.host_agreed != 0) && (pb.client_agreed != 0);
         bool cleared = all_green || both_agreed;
@@ -1322,14 +1323,22 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
             bar_r = 0.94f; bar_g = 0.78f; bar_b = 0.28f;
             snprintf(b_line1, sizeof(b_line1), "MUTUAL AGREEMENT REACHED -- READY TO LAUNCH");
             snprintf(b_line2, sizeof(b_line2), "BOTH PLAYERS REVIEWED DIFFERENCES AND AGREED TO PROCEED");
+        } else if (mods_checking && ver_ok && pb.sim_diff_count == 0) {
+            snprintf(b_line1, sizeof(b_line1), "COMPARING MOD FILES ON BOTH PCS...");
+            snprintf(b_line2, sizeof(b_line2), "LARGE MODS CAN TAKE A FEW SECONDS THE FIRST TIME");
         } else {
             bnr_r = 0.28f; bnr_g = 0.12f; bnr_b = 0.06f;
             bar_r = 0.96f; bar_g = 0.42f; bar_b = 0.20f;
             snprintf(b_line1, sizeof(b_line1), "REVIEW REQUIRED: %s%s%u SIM SETTING(S) DIFFER",
                      ver_ok ? "" : "VERSION DIFF | ",
-                     mods_ok ? "" : "MODS DIFF | ",
+                     mods_ok || mods_checking ? "" : "MODS DIFF | ",
                      static_cast<unsigned>(pb.sim_diff_count));
-            snprintf(b_line2, sizeof(b_line2), "SYNC IN EITHER DIRECTION BELOW OR BOTH CLICK AGREE BEFORE LAUNCH");
+            if (pb.mods_diff[0]) {
+                pb.mods_diff[sizeof(pb.mods_diff) - 1] = '\0';
+                snprintf(b_line2, sizeof(b_line2), strlen(pb.mods_diff) > 82 ? "%.80s.." : "%s", pb.mods_diff);
+            } else {
+                snprintf(b_line2, sizeof(b_line2), "SYNC IN EITHER DIRECTION BELOW OR BOTH CLICK AGREE BEFORE LAUNCH");
+            }
         }
         push_rect(cx, cy, cw, 42.0f, bnr_r, bnr_g, bnr_b, 0.94f * a, sw, sh);
         push_border(cx, cy, cw, 42.0f, 1.0f, bar_r, bar_g, bar_b, 0.85f * a, sw, sh);
@@ -1371,14 +1380,14 @@ void render_ingame_menu(const coop::HudSnapshot& snap, float sw, float sh) {
         char hm_s[32], cm_s[32];
         trunc_str(has_pb ? pb.host_mods_summary : "--", hm_s, 24);
         trunc_str(has_pb ? pb.client_mods_summary : "--", cm_s, 24);
-        if (linked && !mods_ok) {
+        if (linked && !mods_ok && !mods_checking) {
             push_rect(cx + 1.0f, core_y + 24.0f, cw - 2.0f, 24.0f, 0.34f, 0.14f, 0.06f, 0.72f * a, sw, sh);
         }
-        push_text(col_name, core_y + 29.0f, 1.08f, "USER MODS (ORDER)", 0.76f, 0.82f, 0.72f, a, sw, sh);
+        push_text(col_name, core_y + 29.0f, 1.08f, "MODS (ORDER + FILES)", 0.76f, 0.82f, 0.72f, a, sw, sh);
         push_text(col_host, core_y + 29.0f, 1.05f, hm_s, 0.94f, 0.95f, 0.88f, a, sw, sh);
         push_text(col_cli,  core_y + 29.0f, 1.05f, cm_s, 0.94f, 0.95f, 0.88f, a, sw, sh);
         if (linked) {
-            push_text(col_stat, core_y + 29.0f, 1.08f, mods_ok ? "MATCH" : "DIFF!",
+            push_text(col_stat, core_y + 29.0f, 1.08f, mods_ok ? "MATCH" : mods_checking ? "CHECKING" : "DIFF!",
                       mods_ok ? 0.32f : 0.98f, mods_ok ? 0.92f : 0.30f, mods_ok ? 0.44f : 0.24f, a, sw, sh);
         }
 

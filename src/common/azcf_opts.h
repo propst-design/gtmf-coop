@@ -201,7 +201,8 @@ inline void format_sim_opt_value(size_t idx, uint32_t raw_val, char* buf, size_t
 // Ignores official DLCs (priority == 4) and base game layers (priority <= 3) so players with different DLC
 // libraries never trigger false MOD MISMATCH warnings, while missing/reordered user mods are caught by name!
 inline bool read_user_addons_from_paths(const uint8_t* data, size_t sz,
-                                        std::string& out_summary, uint32_t& out_crc) {
+                                        std::string& out_summary, uint32_t& out_crc,
+                                        std::vector<std::string>* out_names = nullptr) {
     out_summary = "VANILLA";
     out_crc = proto::crc32_compute("VANILLA", 7);
     if (!data || sz < 0x40 || sz > 4u * 1024u * 1024u) return false;
@@ -282,6 +283,7 @@ inline bool read_user_addons_from_paths(const uint8_t* data, size_t sz,
     for (size_t i = 0; i < addons.size(); ++i) {
         if (i > 0) joined += ", ";
         joined += addons[i].name;
+        if (out_names) out_names->push_back(addons[i].name);
     }
     out_summary = joined;
     out_crc = proto::crc32_compute(joined.data(), joined.size());
