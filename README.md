@@ -5,7 +5,7 @@
 > [!WARNING]
 > **Early Work-in-Progress (WIP):** This mod is in active early development. Expect rough edges, bugs, and frequent changes as features are tested and refined. Please back up any important campaign saves before use and report issues on the [Issues](https://github.com/propst-design/gtmf-coop/issues) page.
 
-Non-invasive 2-player deterministic lockstep Co-op (same side vs. AI) for **Graviteam Tactics: Mius-Front** supporting both **Quick Battle (Skirmish)** and **Campaign Co-op** (`opgame -> tacgame -> opgame`) over LAN or WAN — with a built-in **In-Game Co-op Control Menu (`F6`)** and **Diegetic Tactical Markers**.
+Non-invasive 2-player deterministic lockstep Co-op (same side vs. AI) for **Graviteam Tactics: Mius-Front** supporting both **Quick Battle (Skirmish)** and **Campaign Co-op** (`opgame -> tacgame -> opgame`) over LAN or WAN — with a built-in **In-Game Co-op Control Menu (`Ctrl+F8`)** and **Diegetic Tactical Markers**.
 
 Zero vanilla game files are permanently modified. Single-Player works completely normally when offline.
 
@@ -57,9 +57,29 @@ No batch scripts required — launch straight from Steam!
 
 **Units move smoothly between simulation turns:** co-op simulates 20 times a second, and each PC draws vehicles, soldiers, running tank tracks, shells, tracers with their smoke trails, and a camera that follows a unit gliding between those turns. This only changes what is drawn, so it cannot affect sync and the two players may set it differently. They are shown up to one turn (about 50 ms) late. To turn it off, set `smooth_units=0` under `[ui]` in `gtmf_coop.ini`.
 
-**Deployment is shared:** either player can place, turn and arrange squads (including the formation, ambush, turn and mount/dismount controls), and both see every move. Before the battle starts, the mod checks that every unit stands in the same place on both PCs. If not, the start is held and the HUD says `SQUADS DIFFER`; move the squads concerned, or have both players ready up again to start anyway.
+**Deployment is shared:** either player can place, turn and arrange squads (including the formation, ambush, turn and mount/dismount controls), and both see every move. Before the battle starts, the mod checks that every unit stands in the same place on both PCs. If not, the start is held and the HUD says `SQUADS DIFFER`; move the squads concerned, or have both players ready up again to start anyway (not recommended: the battle will probably be out of sync from the start).
 
-Both players share command of the same side vs. AI, have completely independent cameras and 2D tactical map (`M`) views, and automatically see diegetic markers for each other's camera reticle, selected units, recent orders, claimed platoons, and tactical pings (all individually toggleable in the `F6 -> MARKERS & HUD` tab).
+Both players share command of the same side vs. AI, have completely independent cameras and 2D tactical map (`M`) views, and automatically see diegetic markers for each other's camera reticle, selected units, recent orders, claimed platoons, and tactical pings (all individually toggleable in the `MARKERS & HUD` tab of the co-op menu).
+
+---
+
+## Known Issues
+
+*Last updated for v0.4.8.*
+
+**Current limits**
+- **Two-PC testing is thin.** v0.4.8 has been tested with two copies of the game on one PC. A full battle between two PCs has not been confirmed on it yet.
+- **Long battles, heavy losses and aircraft** have had little testing.
+- **A desynced battle cannot recover.** Save the desync reports, then start a new battle.
+- **Pausing may still carry some risk.** An earlier version desynced on an unpause. v0.4.8 fixes the likely cause, but that is not proven.
+
+**Common mistakes**
+- **Different versions:** both players need the same co-op version. v0.4.8 cannot connect to older ones.
+- **Different mods or settings:** both should match before you start. The co-op menu warns about differences.
+- **Dragging squads in deployment:** dragging does nothing. Select a squad or platoon, then **right-click** a square in your own zone. Blue squares are the enemy's zone. If right-clicking does nothing, press `M` once.
+- **`SQUADS DIFFER`:** do not start anyway. Move the squads concerned, or restart the battle.
+
+Found something else? Please use the [bug report form](https://github.com/propst-design/gtmf-coop/issues/new?template=bug_report.yml). If you are curious why these battles desync, or want to help, read [docs/PITFALLS.md](docs/PITFALLS.md).
 
 ---
 
@@ -69,7 +89,7 @@ Every co-op battle writes a short plain-text report on both PCs:
 
 `Graviteam Tactics Mius-Front\gtmf_coop\logs\desync_report_slot0.txt`
 
-It compares the two PCs (CPU, game build, plugins, maths results), then every turn compares squads, vehicles, soldiers and random numbers, including during deployment. It names the first thing that differed and the turn it happened. Either player's report is enough. **Copy it before the next battle, which overwrites it.** Both PCs need v0.1.9 or newer for the report, and both need v0.2.0 or newer to play together, because older versions do not understand shared deployment.
+It compares the two PCs (CPU, game build, plugins, maths results), then every turn compares squads, vehicles, soldiers and random numbers, including during deployment. It names the first thing that differed and the turn it happened. One player's report is enough to start with, and both are better (the joiner's is `desync_report_slot1.txt`). **Copy it before the next battle, which overwrites it.** Both PCs need v0.1.9 or newer for the report, and both need v0.2.0 or newer to play together, because older versions do not understand shared deployment.
 
 ---
 
@@ -98,7 +118,7 @@ Automatically managed by the in-game co-op menu (stored in the game root next to
 
 ## Troubleshooting & Clean Uninstall
 
-- **Logs**: Written to `gtmf_coop\logs\` (`bridge_slot*.log`, `mod_slot*.log`).
+- **Logs**: Written to `gtmf_coop\logs\` (`bridge_slot*.log`, `mod_slot*.log`). **Before posting them publicly:** both can contain player names, and the joiner's `mod_slot*.log` can contain the host's IP address. `gtmf_coop.ini` holds both too. The desync reports contain neither.
 - **Single-Player**: Launch the game normally through Steam without clicking Host/Join. The mod stays dormant, preserves full native multithreading, and keeps the HUD hidden.
 - **Plugin Host ABI v1**: Exposes a generic runtime C ABI (`gtmf_coop_get_plugin_api`) so independent gameplay mods can optionally share engine hooks and sync custom events over lockstep without interfering with Co-op.
 - **Clean Uninstall**: Run **`uninstall_coop.bat`** (or `gtmf_coop\uninstall.bat`) or simply delete `dinput8.dll`, `gtmf_coop_bridge.exe`, and `gtmf_coop.ini` from your game folder.
