@@ -13,7 +13,7 @@ Zero vanilla game files are permanently modified. Single-Player works completely
 
 ## Install (Ready-to-Play Release)
 
-1. Download **`gtmf-coop-v0.4.9.zip`** from the [Releases](../../releases) page.
+1. Download **`gtmf-coop-v0.5.0.zip`** from the [Releases](../../releases) page.
 2. Extract its contents directly into your **`Graviteam Tactics Mius-Front`** game folder (the folder containing `starter_x64.exe`).
 3. Click **Play** in Steam as normal!
 
@@ -65,7 +65,7 @@ Both players share command of the same side vs. AI, have completely independent 
 
 ## Known Issues
 
-*Last updated for v0.4.9.*
+*Last updated for v0.5.0.*
 
 **Current limits**
 - **Two-PC testing is thin, but it does work.** On v0.4.7, two players on separate PCs played for about 10 minutes in sync before a desync, which was traced to a bug in how orders were shared and fixed in v0.4.8. v0.4.8 itself has only been tested with two copies of the game on one PC so far.

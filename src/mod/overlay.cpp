@@ -18,10 +18,12 @@
 #include <cmath>
 #include <atomic>
 #include <mutex>
+#include <algorithm>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
+#pragma comment(lib, "gdi32.lib")
 
 namespace gtmf::overlay {
 
@@ -57,28 +59,34 @@ static const uint8_t FONT5X7[95][5] = {
 
 struct Vertex2D {
     float x, y;
+    float u, v;
     float r, g, b, a;
 };
 
 constexpr size_t MAX_VERTS = 262144;
 
 const char* g_hlsl = R"(
+Texture2D fontTex : register(t0);
+SamplerState fontSamp : register(s0);
 struct VSIn {
     float2 pos : POSITION;
+    float2 uv  : TEXCOORD0;
     float4 col : COLOR;
 };
 struct PSIn {
     float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
     float4 col : COLOR;
 };
 PSIn VSMain(VSIn v) {
     PSIn o;
     o.pos = float4(v.pos, 0.0, 1.0);
+    o.uv  = v.uv;
     o.col = v.col;
     return o;
 }
 float4 PSMain(PSIn i) : SV_TARGET {
-    return i.col;
+    return i.col * fontTex.Sample(fontSamp, i.uv);
 }
 )";
 
@@ -86,15 +94,31 @@ using RenderPrePresent_t = void(__fastcall*)(void* render_d3d11);
 hook::InlineHook g_hk_pre_present;
 constexpr uintptr_t BASIC_RENDER_PRE_PRESENT_RVA = 0x86680; // stolen = 18 bytes, called right before [rcx+0x50]->Present()
 
-ID3D11Device*           g_dev = nullptr;
-ID3D11DeviceContext*    g_ctx = nullptr;
-ID3D11VertexShader*     g_vs  = nullptr;
-ID3D11PixelShader*      g_ps  = nullptr;
-ID3D11InputLayout*      g_il  = nullptr;
-ID3D11Buffer*           g_vb  = nullptr;
-ID3D11BlendState*       g_bs  = nullptr;
-ID3D11RasterizerState*  g_rs  = nullptr;
-ID3D11DepthStencilState* g_ds = nullptr;
+ID3D11Device*             g_dev       = nullptr;
+ID3D11DeviceContext*      g_ctx       = nullptr;
+ID3D11VertexShader*       g_vs        = nullptr;
+ID3D11PixelShader*        g_ps        = nullptr;
+ID3D11InputLayout*        g_il        = nullptr;
+ID3D11Buffer*             g_vb        = nullptr;
+ID3D11BlendState*         g_bs        = nullptr;
+ID3D11RasterizerState*    g_rs        = nullptr;
+ID3D11DepthStencilState*  g_ds        = nullptr;
+ID3D11Texture2D*          g_font_tex  = nullptr;
+ID3D11ShaderResourceView* g_font_srv  = nullptr;
+ID3D11SamplerState*       g_font_samp = nullptr;
+
+constexpr int   kAtlasW = 512;
+constexpr int   kAtlasH = 256;
+constexpr float kSolidU = 1.5f / static_cast<float>(kAtlasW);
+constexpr float kSolidV = 1.5f / static_cast<float>(kAtlasH);
+
+struct GlyphMetric {
+    float u0 = 0.0f, v0 = 0.0f, u1 = 0.0f, v1 = 0.0f;
+    float w_px = 0.0f, h_px = 0.0f, adv_px = 0.0f;
+};
+bool        g_atlas_ready = false;
+GlyphMetric g_glyphs[95] = {};
+float       g_atlas_cap_h = 18.0f;
 
 std::vector<Vertex2D>   g_verts;
 std::atomic<bool>       g_visible{true};
@@ -301,6 +325,10 @@ void track_game_hwnd(HWND hwnd) {
 }
 
 void release_all_d3d() {
+    g_atlas_ready = false;
+    if (g_font_samp) { g_font_samp->Release(); g_font_samp = nullptr; }
+    if (g_font_srv)  { g_font_srv->Release();  g_font_srv  = nullptr; }
+    if (g_font_tex)  { g_font_tex->Release();  g_font_tex  = nullptr; }
     if (g_ds)  { g_ds->Release(); g_ds = nullptr; }
     if (g_rs)  { g_rs->Release(); g_rs = nullptr; }
     if (g_bs)  { g_bs->Release(); g_bs = nullptr; }
@@ -310,6 +338,131 @@ void release_all_d3d() {
     if (g_vs)  { g_vs->Release(); g_vs = nullptr; }
     if (g_ctx) { g_ctx->Release(); g_ctx = nullptr; }
     if (g_dev) { g_dev->Release(); g_dev = nullptr; }
+}
+
+void build_font_atlas() {
+    g_atlas_ready = false;
+    if (!g_dev) return;
+
+    HDC hdc = CreateCompatibleDC(nullptr);
+    if (!hdc) return;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth       = kAtlasW;
+    bmi.bmiHeader.biHeight      = -kAtlasH;
+    bmi.bmiHeader.biPlanes      = 1;
+    bmi.bmiHeader.biBitCount    = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    uint8_t* dib_bits = nullptr;
+    HBITMAP hbm = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, reinterpret_cast<void**>(&dib_bits), nullptr, 0);
+    if (!hbm || !dib_bits) {
+        if (hbm) DeleteObject(hbm);
+        DeleteDC(hdc);
+        return;
+    }
+    memset(dib_bits, 0, static_cast<size_t>(kAtlasW) * kAtlasH * 4);
+    HGDIOBJ old_bm = SelectObject(hdc, hbm);
+
+    HFONT hfont = CreateFontW(-22, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                              DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                              ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Bahnschrift");
+    if (!hfont) {
+        hfont = CreateFontW(-22, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                            DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                            ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    }
+    if (!hfont) {
+        SelectObject(hdc, old_bm);
+        DeleteObject(hbm);
+        DeleteDC(hdc);
+        return;
+    }
+
+    HGDIOBJ old_font = SelectObject(hdc, hfont);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, RGB(255, 255, 255));
+
+    TEXTMETRICA tm{};
+    GetTextMetricsA(hdc, &tm);
+    g_atlas_cap_h = static_cast<float>((std::max)(12L, tm.tmAscent));
+
+    constexpr int kCellW = 32;
+    constexpr int kCellH = 38;
+    constexpr int kCols  = 16;
+    constexpr int kStartY = 16;
+
+    for (int i = 0; i < 95; ++i) {
+        char ch = static_cast<char>(32 + i);
+        SIZE sz{};
+        GetTextExtentPoint32A(hdc, &ch, 1, &sz);
+        int col = i % kCols;
+        int row = i / kCols;
+        int px  = col * kCellW + 2;
+        int py  = kStartY + row * kCellH + 2;
+        TextOutA(hdc, px, py, &ch, 1);
+
+        float gw = static_cast<float>((std::min)(kCellW - 4, static_cast<int>(sz.cx) + 2));
+        float gh = static_cast<float>((std::min)(kCellH - 4, static_cast<int>(sz.cy) + 2));
+        g_glyphs[i].u0     = static_cast<float>(px) / static_cast<float>(kAtlasW);
+        g_glyphs[i].v0     = static_cast<float>(py) / static_cast<float>(kAtlasH);
+        g_glyphs[i].u1     = static_cast<float>(px + gw) / static_cast<float>(kAtlasW);
+        g_glyphs[i].v1     = static_cast<float>(py + gh) / static_cast<float>(kAtlasH);
+        g_glyphs[i].w_px   = gw;
+        g_glyphs[i].h_px   = gh;
+        g_glyphs[i].adv_px = static_cast<float>(sz.cx);
+    }
+    GdiFlush();
+
+    std::vector<uint32_t> rgba(static_cast<size_t>(kAtlasW) * kAtlasH, 0);
+    for (int y = 0; y < kAtlasH; ++y) {
+        for (int x = 0; x < kAtlasW; ++x) {
+            size_t idx = static_cast<size_t>(y) * kAtlasW + x;
+            if (x < 4 && y < 4) {
+                rgba[idx] = 0xFFFFFFFFu;
+            } else {
+                uint8_t r = dib_bits[idx * 4 + 2];
+                float lum = powf(static_cast<float>(r) / 255.0f, 0.85f);
+                uint8_t a = static_cast<uint8_t>((std::min)(255.0f, lum * 255.0f + 0.5f));
+                rgba[idx] = (static_cast<uint32_t>(a) << 24) | 0x00FFFFFFu;
+            }
+        }
+    }
+
+    SelectObject(hdc, old_font);
+    DeleteObject(hfont);
+    SelectObject(hdc, old_bm);
+    DeleteObject(hbm);
+    DeleteDC(hdc);
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width            = kAtlasW;
+    td.Height           = kAtlasH;
+    td.MipLevels        = 1;
+    td.ArraySize        = 1;
+    td.Format           = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage            = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags        = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem     = rgba.data();
+    init.SysMemPitch = kAtlasW * 4;
+
+    if (SUCCEEDED(g_dev->CreateTexture2D(&td, &init, &g_font_tex)) && g_font_tex) {
+        if (SUCCEEDED(g_dev->CreateShaderResourceView(g_font_tex, nullptr, &g_font_srv)) && g_font_srv) {
+            D3D11_SAMPLER_DESC sd{};
+            sd.Filter         = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+            sd.AddressU       = D3D11_TEXTURE_ADDRESS_CLAMP;
+            sd.AddressV       = D3D11_TEXTURE_ADDRESS_CLAMP;
+            sd.AddressW       = D3D11_TEXTURE_ADDRESS_CLAMP;
+            sd.MaxLOD         = D3D11_FLOAT32_MAX;
+            if (SUCCEEDED(g_dev->CreateSamplerState(&sd, &g_font_samp)) && g_font_samp) {
+                g_atlas_ready = true;
+            }
+        }
+    }
 }
 
 bool ensure_d3d_resources(IDXGISwapChain* sc) {
@@ -338,11 +491,12 @@ bool ensure_d3d_resources(IDXGISwapChain* sc) {
         g_dev->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &g_vs);
         g_dev->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &g_ps);
 
-        D3D11_INPUT_ELEMENT_DESC ied[2] = {
+        D3D11_INPUT_ELEMENT_DESC ied[3] = {
             {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0},
-            {"COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 8,  D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 8,  D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
         };
-        g_dev->CreateInputLayout(ied, 2, vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), &g_il);
+        g_dev->CreateInputLayout(ied, 3, vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), &g_il);
         vs_blob->Release();
         ps_blob->Release();
 
@@ -374,6 +528,8 @@ bool ensure_d3d_resources(IDXGISwapChain* sc) {
         dsd.DepthEnable = FALSE;
         dsd.StencilEnable = FALSE;
         g_dev->CreateDepthStencilState(&dsd, &g_ds);
+
+        build_font_atlas();
     }
     return g_dev && g_ctx && g_vs && g_ps && g_il && g_vb && g_bs;
 }
@@ -384,30 +540,83 @@ void push_rect(float x, float y, float w, float h, float r, float g, float b, fl
     float y0 = 1.0f - (y / sh) * 2.0f;
     float x1 = ((x + w) / sw) * 2.0f - 1.0f;
     float y1 = 1.0f - ((y + h) / sh) * 2.0f;
-    g_verts.push_back({x0, y0, r, g, b, a});
-    g_verts.push_back({x1, y0, r, g, b, a});
-    g_verts.push_back({x1, y1, r, g, b, a});
-    g_verts.push_back({x0, y0, r, g, b, a});
-    g_verts.push_back({x1, y1, r, g, b, a});
-    g_verts.push_back({x0, y1, r, g, b, a});
+    g_verts.push_back({x0, y0, kSolidU, kSolidV, r, g, b, a});
+    g_verts.push_back({x1, y0, kSolidU, kSolidV, r, g, b, a});
+    g_verts.push_back({x1, y1, kSolidU, kSolidV, r, g, b, a});
+    g_verts.push_back({x0, y0, kSolidU, kSolidV, r, g, b, a});
+    g_verts.push_back({x1, y1, kSolidU, kSolidV, r, g, b, a});
+    g_verts.push_back({x0, y1, kSolidU, kSolidV, r, g, b, a});
+}
+
+void push_tex_quad(float x, float y, float w, float h, float u0, float v0, float u1, float v1,
+                   float r, float g, float b, float a, float sw, float sh) {
+    if (g_verts.size() + 6 > MAX_VERTS) return;
+    float x0 = (x / sw) * 2.0f - 1.0f;
+    float y0 = 1.0f - (y / sh) * 2.0f;
+    float x1 = ((x + w) / sw) * 2.0f - 1.0f;
+    float y1 = 1.0f - ((y + h) / sh) * 2.0f;
+    g_verts.push_back({x0, y0, u0, v0, r, g, b, a});
+    g_verts.push_back({x1, y0, u1, v0, r, g, b, a});
+    g_verts.push_back({x1, y1, u1, v1, r, g, b, a});
+    g_verts.push_back({x0, y0, u0, v0, r, g, b, a});
+    g_verts.push_back({x1, y1, u1, v1, r, g, b, a});
+    g_verts.push_back({x0, y1, u0, v1, r, g, b, a});
+}
+
+float measure_text_width(const char* txt, float scale) {
+    if (!txt) return 0.0f;
+    if (!g_atlas_ready) return static_cast<float>(strlen(txt)) * 6.0f * scale;
+    float s = (11.5f * scale) / g_atlas_cap_h;
+    float w = 0.0f;
+    for (const char* p = txt; *p; ++p) {
+        int idx = static_cast<unsigned char>(*p) - 32;
+        if (idx >= 0 && idx < 95) w += g_glyphs[idx].adv_px * s;
+        else                      w += 6.0f * scale;
+    }
+    return w;
 }
 
 void push_text(float x, float y, float scale, const char* txt, float r, float g, float b, float a, float sw, float sh) {
-    float cx = x;
-    for (const char* p = txt; *p; ++p) {
-        unsigned char c = static_cast<unsigned char>(*p);
-        if (c >= 32 && c <= 126) {
-            const uint8_t* cols = FONT5X7[c - 32];
-            for (int col = 0; col < 5; ++col) {
-                uint8_t bits = cols[col];
-                for (int row = 0; row < 7; ++row) {
-                    if (bits & (1u << row)) {
-                        push_rect(cx + col * scale, y + row * scale, scale, scale, r, g, b, a, sw, sh);
+    if (!txt) return;
+    if (!g_atlas_ready) {
+        float cx = x;
+        for (const char* p = txt; *p; ++p) {
+            unsigned char c = static_cast<unsigned char>(*p);
+            if (c >= 32 && c <= 126) {
+                const uint8_t* cols = FONT5X7[c - 32];
+                for (int col = 0; col < 5; ++col) {
+                    uint8_t bits = cols[col];
+                    for (int row = 0; row < 7; ++row) {
+                        if (bits & (1u << row)) {
+                            push_rect(cx + col * scale, y + row * scale, scale, scale, r, g, b, a, sw, sh);
+                        }
                     }
                 }
             }
+            cx += 6.0f * scale;
         }
-        cx += 6.0f * scale;
+        return;
+    }
+
+    float s = (11.5f * scale) / g_atlas_cap_h;
+    float cx = x;
+    float cy = y - 2.0f * scale;
+    for (const char* p = txt; *p; ++p) {
+        int idx = static_cast<unsigned char>(*p) - 32;
+        if (idx >= 0 && idx < 95) {
+            const GlyphMetric& gm = g_glyphs[idx];
+            if (idx > 0 && gm.w_px > 0.0f && gm.h_px > 0.0f) {
+                float gw = gm.w_px * s;
+                float gh = gm.h_px * s;
+                push_tex_quad(cx + 1.0f, cy + 1.0f, gw, gh, gm.u0, gm.v0, gm.u1, gm.v1,
+                              0.0f, 0.0f, 0.0f, 0.70f * a, sw, sh);
+                push_tex_quad(cx, cy, gw, gh, gm.u0, gm.v0, gm.u1, gm.v1,
+                              r, g, b, a, sw, sh);
+            }
+            cx += gm.adv_px * s;
+        } else {
+            cx += 6.0f * scale;
+        }
     }
 }
 
@@ -416,9 +625,9 @@ void push_tri(float x0, float y0, float x1, float y1, float x2, float y2,
     if (g_verts.size() + 3 > MAX_VERTS) return;
     auto nx = [&](float x) { return (x / sw) * 2.0f - 1.0f; };
     auto ny = [&](float y) { return 1.0f - (y / sh) * 2.0f; };
-    g_verts.push_back({nx(x0), ny(y0), r, g, b, a});
-    g_verts.push_back({nx(x1), ny(y1), r, g, b, a});
-    g_verts.push_back({nx(x2), ny(y2), r, g, b, a});
+    g_verts.push_back({nx(x0), ny(y0), kSolidU, kSolidV, r, g, b, a});
+    g_verts.push_back({nx(x1), ny(y1), kSolidU, kSolidV, r, g, b, a});
+    g_verts.push_back({nx(x2), ny(y2), kSolidU, kSolidV, r, g, b, a});
 }
 
 void push_line(float x0, float y0, float x1, float y1, float thick,
@@ -479,9 +688,8 @@ void push_corner_brackets(float cx, float cy, float hw, float hh, float arm, flo
 
 void push_pill_tag(float cx, float y, float scale, const char* txt,
                    float ar, float ag, float ab, float alpha, float sw, float sh) {
-    size_t len = strlen(txt);
-    float tw = static_cast<float>(len) * 6.0f * scale;
-    float th = 7.0f * scale;
+    float tw = measure_text_width(txt, scale);
+    float th = g_atlas_ready ? (10.5f * scale) : (7.0f * scale);
     float pad_x = 5.0f;
     float pad_y = 3.0f;
     float bx = cx - (tw * 0.5f) - pad_x;
@@ -845,8 +1053,8 @@ void push_border(float x, float y, float w, float h, float thick,
 
 void push_text_centered(float x, float y, float w, float h, float scale, const char* txt,
                         float r, float g, float b, float a, float sw, float sh) {
-    float tw = static_cast<float>(strlen(txt)) * 6.0f * scale;
-    float th = 7.0f * scale;
+    float tw = measure_text_width(txt, scale);
+    float th = g_atlas_ready ? (10.5f * scale) : (7.0f * scale);
     float tx = x + (w - tw) * 0.5f;
     float ty = y + (h - th) * 0.5f;
     push_text(tx, ty, scale, txt, r, g, b, a, sw, sh);
@@ -901,12 +1109,13 @@ void ui_textbox(int field_id, float x, float y, float w, float h, const char* la
     push_border(x, y, w, h, focused ? 1.8f : 1.0f, br, bg, bb, 0.92f * alpha, sw, sh);
 
     float scale = 1.40f;
-    float ty = y + (h - 7.0f * scale) * 0.5f;
+    float th = g_atlas_ready ? (10.5f * scale) : (7.0f * scale);
+    float ty = y + (h - th) * 0.5f;
     push_text(x + 10.0f, ty, scale, val.c_str(), 0.96f, 0.97f, 0.92f, alpha, sw, sh);
     if (focused && ((GetTickCount64() / 480ULL) % 2ULL == 0)) {
-        float cx = x + 10.0f + static_cast<float>(val.size()) * 6.0f * scale + 1.0f;
+        float cx = x + 10.0f + measure_text_width(val.c_str(), scale) + 1.0f;
         if (cx < x + w - 6.0f) {
-            push_rect(cx, ty - 1.0f, 2.0f, 7.0f * scale + 2.0f, 0.94f, 0.76f, 0.28f, alpha, sw, sh);
+            push_rect(cx, ty - 1.0f, 2.0f, th + 2.0f, 0.94f, 0.76f, 0.28f, alpha, sw, sh);
         }
     }
 }
@@ -933,7 +1142,8 @@ bool ui_checkbox(float x, float y, float w, float h, const char* label, bool& va
     if (val) {
         push_rect(bx + 4.0f, by + 4.0f, 10.0f, 10.0f, 0.42f, 0.86f, 0.44f, 0.98f * alpha, sw, sh);
     }
-    push_text(bx + 28.0f, y + (h - 7.0f * 1.3f) * 0.5f, 1.3f, label,
+    float cb_th = g_atlas_ready ? (10.5f * 1.3f) : (7.0f * 1.3f);
+    push_text(bx + 28.0f, y + (h - cb_th) * 0.5f, 1.3f, label,
               hover ? 0.98f : 0.88f, hover ? 0.99f : 0.91f, hover ? 0.94f : 0.85f, alpha, sw, sh);
     return clicked;
 }
@@ -1712,7 +1922,7 @@ void render_hud(IDXGISwapChain* sc) {
         const char* tag = snap.desync_detected ? "DESYNC" : snap.peer_dropped_mid_battle ? "PARTNER LEFT" : show_warn_bar ? "WARNING"
                         : differ ? "SQUADS DIFFER" : show_deploy_bar ? (snap.local_deploy_ready ? "READY" : "READY UP")
                         : snap.paused ? "PAUSED" : "CO-OP";
-        const float pw = 38.0f + static_cast<float>(strlen(tag)) * 6.0f * 1.25f, ph = 26.0f;
+        const float pw = 38.0f + measure_text_width(tag, 1.25f), ph = 26.0f;
         float px, py;
         place_hud(pw, ph, sw, sh, px, py);
         const bool hover = !g_menu_open.load() && g_hud_rect.contains(g_mouse_x, g_mouse_y);
@@ -1849,7 +2059,7 @@ void render_hud(IDXGISwapChain* sc) {
         push_border(bx, by, bw, bh, 2.0f, 1.0f, 0.45f * pulse + 0.25f, 0.18f, 0.98f, sw, sh);
         push_text_centered(bx, by, bw, bh, 1.25f, btxt, 1.0f, 0.95f, 0.88f, 1.0f, sw, sh);
     } else if (show_screen_toast) {
-        float tw = static_cast<float>(g_toast_msg.size()) * 6.0f * 1.22f + 28.0f;
+        float tw = measure_text_width(g_toast_msg.c_str(), 1.22f) + 28.0f;
         if (tw > sw - 80.0f) tw = sw - 80.0f;
         float th = 28.0f;
         float tx = (sw - tw) * 0.5f;
@@ -1907,9 +2117,13 @@ void render_hud(IDXGISwapChain* sc) {
     ID3D11VertexShader* prev_vs = nullptr;
     ID3D11PixelShader*  prev_ps = nullptr;
     ID3D11InputLayout*  prev_il = nullptr;
+    ID3D11ShaderResourceView* prev_srv = nullptr;
+    ID3D11SamplerState* prev_samp = nullptr;
     D3D11_PRIMITIVE_TOPOLOGY prev_topo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
     g_ctx->VSGetShader(&prev_vs, nullptr, nullptr);
     g_ctx->PSGetShader(&prev_ps, nullptr, nullptr);
+    g_ctx->PSGetShaderResources(0, 1, &prev_srv);
+    g_ctx->PSGetSamplers(0, 1, &prev_samp);
     g_ctx->IAGetInputLayout(&prev_il);
     g_ctx->IAGetPrimitiveTopology(&prev_topo);
 
@@ -1928,6 +2142,8 @@ void render_hud(IDXGISwapChain* sc) {
     g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     g_ctx->VSSetShader(g_vs, nullptr, 0);
     g_ctx->PSSetShader(g_ps, nullptr, 0);
+    if (g_font_srv)  g_ctx->PSSetShaderResources(0, 1, &g_font_srv);
+    if (g_font_samp) g_ctx->PSSetSamplers(0, 1, &g_font_samp);
     g_ctx->Draw(static_cast<UINT>(g_verts.size()), 0);
 
     // Restore D3D11 state & release transient backbuffer RTV
@@ -1946,6 +2162,10 @@ void render_hud(IDXGISwapChain* sc) {
     if (prev_vs) prev_vs->Release();
     g_ctx->PSSetShader(prev_ps, nullptr, 0);
     if (prev_ps) prev_ps->Release();
+    g_ctx->PSSetShaderResources(0, 1, &prev_srv);
+    if (prev_srv) prev_srv->Release();
+    g_ctx->PSSetSamplers(0, 1, &prev_samp);
+    if (prev_samp) prev_samp->Release();
     g_ctx->IASetInputLayout(prev_il);
     if (prev_il) prev_il->Release();
     g_ctx->IASetPrimitiveTopology(prev_topo);

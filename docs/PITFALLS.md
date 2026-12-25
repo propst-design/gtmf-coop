@@ -53,5 +53,5 @@ The game was built for one player, so it often lets **your screen** affect **the
 
 - One two-PC battle split on the turn it was unpaused. The order mark above is the likely cause, but this was never proven.
 - Windows' own maths functions matched on the one AMD and Intel pair tested. Other Windows versions could differ.
-- Around 44 more places in `adv_game` check the camera and have not been reviewed.
+- Static disassembly audit of `adv_game.codelib` (2026-12-25): all `vt[0xD0]`/`vt[0xD8]`/`vt[0x80]` and float-threshold sites were inspected. Only `i_pileff` (`0x0FC263`) calls `i_camera->vt[0xD0]` for render-only caterpillar track-link draw culling (`< [rbx+0x154]`); `SquadVoiceTick` (`0x06F820`) is already isolated by `Detour_SquadVoiceTick`. No unpatched `i_camera` gameplay/RNG gates were found in `adv_game.codelib`.
 - Heavy losses, aircraft and long battles between two PCs have had little testing.

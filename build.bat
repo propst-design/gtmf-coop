@@ -44,7 +44,7 @@ cl /nologo /std:c++17 /O2 /MD /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /LD ^
    src\mod\engine_hooks.cpp ^
    src\mod\overlay.cpp ^
    src\mod\dllmain.cpp ^
-   /link /DEF:src\mod\dinput8.def user32.lib d3d11.lib dxgi.lib d3dcompiler.lib
+   /link /DEF:src\mod\dinput8.def user32.lib gdi32.lib d3d11.lib dxgi.lib d3dcompiler.lib
 if errorlevel 1 exit /b 1
 
 echo [2/2] Compiling gtmf_coop_bridge.exe (Host/Client WAN/LAN Broker)...
