@@ -18,6 +18,7 @@ std::mutex                        g_mtx;
 std::vector<GtmfPluginCallbacksV1> g_plugins;
 std::atomic<uintptr_t>            g_cached_adv_game{0};
 std::atomic<uint32_t>             g_plugin_count{0};
+std::atomic<bool>                 g_enabled{false};
 std::atomic<uint32_t>             g_battle_tab_plugin_count{0};
 
 bool api_register_plugin(const GtmfPluginCallbacksV1* cb) {
@@ -75,6 +76,8 @@ const GtmfCoopHostApiV1 g_host_api = {
 };
 
 } // namespace
+
+void enable() { g_enabled.store(true); }
 
 void notify_battle_init(uintptr_t adv_game_base) {
     g_cached_adv_game.store(adv_game_base);
@@ -183,5 +186,5 @@ float render_battle_tab_slots(const GtmfOverlayDrawV1* draw, float x, float y, f
 } // namespace gtmf::plugin_host
 
 extern "C" const GtmfCoopHostApiV1* __cdecl gtmf_coop_get_plugin_api() {
-    return &gtmf::plugin_host::g_host_api;
+    return gtmf::plugin_host::g_enabled.load() ? &gtmf::plugin_host::g_host_api : nullptr;
 }

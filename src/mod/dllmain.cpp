@@ -3,6 +3,7 @@
 #include "engine_hooks.h"
 #include "lockstep.h"
 #include "overlay.h"
+#include "plugin_host.h"
 
 #include <windows.h>
 #include <thread>
@@ -49,6 +50,7 @@ void bootstrap_worker() {
         return;
     }
 
+    gtmf::plugin_host::enable();
     bool is_tacgame = (GetModuleHandleA("adv_interf.codelib") != nullptr);
     // Start IPC client immediately (retries every 25ms in background)
     gtmf::coop::LockstepManager::instance().init(slot, is_tacgame);

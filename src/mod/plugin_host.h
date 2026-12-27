@@ -5,6 +5,8 @@
 
 namespace gtmf::plugin_host {
 
+// Until this is called the plugin API is not offered, so plugins fall back to standalone mode.
+void enable();
 void notify_battle_init(uintptr_t adv_game_base);
 void notify_frame_update(void* intereff, bool battle_started, bool coop_active, bool menu_open, bool window_focused);
 void notify_sim_tick(void* intereff, uint32_t phys_ms, bool coop_active);
