@@ -9,10 +9,10 @@
 namespace gtmf::track_belt {
 namespace {
 
-constexpr uintptr_t RVA_ADVANCE = 0x59B90;           // moves one track's belt by one physics step
+constexpr uintptr_t RVA_ADVANCE = 0x5A410;           // moves one track's belt by one physics step
 constexpr uintptr_t OFFSET = 0x16C, PITCH = 0x1A0;   // metres rolled, link length
-// mov rax,rsp / push rbx / sub rsp,90h / movaps [rax-28h],xmm6
-constexpr uint8_t EXPECT[15] = { 0x48,0x8B,0xC4, 0x53, 0x48,0x81,0xEC,0x90,0,0,0, 0x0F,0x29,0x70,0xD8 };
+// mov rax,rsp / mov [rax+18h],rbx / mov [rax+20h],rbp / push rsi / push rdi / push r14
+constexpr uint8_t EXPECT[15] = { 0x48,0x8B,0xC4, 0x48,0x89,0x58,0x18, 0x48,0x89,0x68,0x20, 0x56, 0x57, 0x41,0x56 };
 
 using AdvanceFn = void(__fastcall*)(uint8_t* track, float dt);
 hook::InlineHook g_hook;

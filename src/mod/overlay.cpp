@@ -92,7 +92,7 @@ float4 PSMain(PSIn i) : SV_TARGET {
 
 using RenderPrePresent_t = void(__fastcall*)(void* render_d3d11);
 hook::InlineHook g_hk_pre_present;
-constexpr uintptr_t BASIC_RENDER_PRE_PRESENT_RVA = 0x86680; // stolen = 18 bytes, called right before [rcx+0x50]->Present()
+constexpr uintptr_t BASIC_RENDER_PRE_PRESENT_RVA = 0x868A0; // stolen = 18 bytes, called right before [rcx+0x50]->Present()
 
 ID3D11Device*             g_dev       = nullptr;
 ID3D11DeviceContext*      g_ctx       = nullptr;

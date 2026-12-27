@@ -17,11 +17,12 @@ The game was built for one player, so it often lets **your screen** affect **the
 | **Soldier poses** | Soldiers far away or off screen get simpler poses. Sight starts at the head and aim at the weapon. | Give every soldier the full pose. |
 | **Boarding and leaving vehicles** | Past 1,000 m from the camera the game skips the animation and moves the soldier at once. | Use the same path on both PCs. |
 | **Broken tracks** | The distance a track has rolled is only wrapped back to a small number when the track is drawn. When a track breaks, the physics uses that number, now rounded differently. | Wrap it after every physics step. |
+| **Aircraft avoiding each other** | Which of two aircraft gives way was decided by comparing memory addresses. | Fixed by the game itself since the Dec 27 2026 build, in its deterministic mode. |
 | **Burning vehicles** | The spot where a wreck lights the ground depended on which of its smoke was in view (`adv_physic+0x174B40`). | Choose the spot without asking the camera. |
 
 ## What your PC can change
 
-- **CPU maths.** `rsqrtss`, `rsqrtps` and `rcpps` give approximate answers that differ between AMD and Intel. The battle modules use 625 of them. This mod replaces them with exact maths in memory.
+- **CPU maths.** `rsqrtss`, `rsqrtps` and `rcpps` give approximate answers that differ between AMD and Intel. The battle modules use 626 of them. This mod replaces them with exact maths in memory.
 - **Memory addresses.** Five places in `adv_physic` use an object's address as if it were random. Addresses differ on every launch, so use creation IDs instead.
 - **Order of nearby objects.** Lists of neighbours come out in an order that depends on each PC's history, and soldiers bumping into each other are handled in that order. Sort them by something both PCs share.
 - **Threads and clocks.** Background threads, time limits and `GetTickCount` give different results on different PCs. In co-op, battle code runs on one thread and reads a clock that moves with the turns.

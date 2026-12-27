@@ -8,26 +8,27 @@ namespace gtmf::engine {
 // Verified RVAs for GRAVITECH3 ver. 6.00 (Build Sep 20 2024 16:43:17 final release, x64)
 namespace rva {
     // base_shell.codelib
-    constexpr uintptr_t SHELL_THREADPOOL_INIT     = 0x0AD00; // stolen = 15 bytes (edx = num_threads)
-    constexpr uintptr_t SHELL_SET_BATTLE_SEED     = 0x19A50; // stolen = 15 bytes
+    constexpr uintptr_t SHELL_THREADPOOL_INIT     = 0x0AEB0; // stolen = 15 bytes (edx = num_threads)
+    constexpr uintptr_t SHELL_SET_BATTLE_SEED     = 0x19C20; // stolen = 15 bytes
 
     // base_main.codelib
-    constexpr uintptr_t MAIN_GET_TRACK_STATE      = 0x08470; // TrackState* ()
-    constexpr uintptr_t MAIN_CTRLTIMER_TICK       = 0x093B0; // stolen = 14 bytes
-    constexpr uintptr_t MAIN_ENV_GET_BLOOD        = 0x0D6B0; // uint8_t (i_env*) -> [env+0x163F]
-    constexpr uintptr_t MAIN_ENV_GET_POP_TURRET   = 0x0D6C0; // uint8_t (i_env*) -> [env+0x1640]
-    constexpr uintptr_t MAIN_READ_TRACK_FRAME     = 0x1ABF0; // stolen = 16 bytes (DT3 outer frame_dt pump!)
-    constexpr uintptr_t MAIN_CTRLTIMER_VTABLE     = 0x3BA48;
-    constexpr uintptr_t MAIN_ENV_VTABLE           = 0x3C5B8; // i_env vtable (+0x20=get_blood, +0x28=get_pop_turret)
+    constexpr uintptr_t MAIN_GET_TRACK_STATE      = 0x08910; // TrackState* ()
+    constexpr uintptr_t MAIN_CTRLTIMER_TICK       = 0x0DA80; // stolen = 16 bytes
+    constexpr uintptr_t MAIN_ENV_GET_BLOOD        = 0x17970; // uint8_t (i_env*) -> [env+0x163F]
+    constexpr uintptr_t MAIN_ENV_GET_POP_TURRET   = 0x17980; // uint8_t (i_env*) -> [env+0x1640]
+    constexpr uintptr_t MAIN_READ_TRACK_FRAME     = 0x096B0; // stolen = 19 bytes (DT3 outer frame_dt pump!)
+    constexpr uintptr_t MAIN_TRACK_START          = 0x08B10; // stolen = 15; bool (TrackState*, ctrltimer, path, battle, build)
+    constexpr uintptr_t MAIN_ENV_VTABLE           = 0x47E20; // i_env vtable (+0x20=get_blood, +0x28=get_pop_turret)
     constexpr size_t    ENV_VT_GET_BLOOD          = 0x20;
     constexpr size_t    ENV_VT_GET_POP_TURRET     = 0x28;
-    constexpr uintptr_t MAIN_ENV_GET_HORIZON      = 0x0D6D0; // int (i_env*) -> clamp([env+0x1550] ext_horizont + [env+0x1554], 0, 3)
+    constexpr uintptr_t MAIN_ENV_GET_HORIZON      = 0x17990; // int (i_env*) -> clamp([env+0x1550] ext_horizont + [env+0x1554], 0, 3)
     constexpr size_t    ENV_VT_GET_HORIZON        = 0x30;
     constexpr size_t    ENV_OFF_HORIZON_SHIFT     = 0x1554;
     constexpr size_t    CTRLTIMER_VT_SET_SPEED    = 0x18;
     constexpr size_t    CTRLTIMER_VT_SET_PAUSED   = 0x28;
     constexpr size_t    CTRLTIMER_VT_GET_MODE     = 0x40;
     constexpr size_t    CTRLTIMER_VT_RECORD_EVENT = 0x48;
+    constexpr size_t    CTRLTIMER_VT_TRACK_CAMERA = 0x58; // bool (this, float xyz_zoom[4])
 
     // i_objman vtable
     constexpr size_t    OBJMAN_VT_SIM_TICK_MARK   = 0x220; // uint32_t (this, bool is_begin, double sim_time)
@@ -35,54 +36,54 @@ namespace rva {
     constexpr size_t    OBJMAN_OFF_DT1_ENABLED    = 0x25DC;
 
     // basic_game.codelib & basic_input.codelib (smooth native FPS camera, UI/tooltips & input decoupled from lockstep dt)
-    constexpr uintptr_t BASIC_GAME_HIDER_TICK        = 0x01E000; // stolen = 16 bytes (i_hider::tick(hider, float dt) - UI panels/menus/tooltips)
-    constexpr uintptr_t BASIC_RENDER_FADER_TICK   = 0x39E90; // i_fader "tick"(this, ev): ev+0x10 = frame dt, +0x170 = time left
-    constexpr uintptr_t BASIC_GAME_CAMERA_TICK       = 0x032740; // stolen = 14 bytes (i_camera::tick(cam, float dt))
-    constexpr uintptr_t BASIC_GAME_CURSOR_TICK_IMPL  = 0x10E8D0; // i_cursor::tick(cursor, float dt) - tooltip hover accumulator [+0x1D0]
-    constexpr uintptr_t BASIC_GAME_CURSOR_TICK_THUNK = 0x111700; // 10-byte thunk + 6B int3 pad -> 14B direct jump
-    constexpr uintptr_t BASIC_INPUT_TICK             = 0x005CF0; // stolen = 16 bytes (i_input::tick(inp, float dt))
+    constexpr uintptr_t BASIC_GAME_HIDER_TICK        = 0x01E250; // stolen = 16 bytes (i_hider::tick(hider, float dt) - UI panels/menus/tooltips)
+    constexpr uintptr_t BASIC_RENDER_FADER_TICK   = 0x3A0D0; // i_fader "tick"(this, ev): ev+0x10 = frame dt, +0x170 = time left
+    constexpr uintptr_t BASIC_GAME_CAMERA_TICK       = 0x032990; // stolen = 14 bytes (i_camera::tick(cam, float dt))
+    constexpr uintptr_t BASIC_GAME_CURSOR_TICK_IMPL  = 0x1102D0; // i_cursor::tick(cursor, float dt) - tooltip hover accumulator [+0x1D0]
+    constexpr uintptr_t BASIC_GAME_CURSOR_TICK_THUNK = 0x113100; // 10-byte thunk + 6B int3 pad -> 14B direct jump
+    constexpr uintptr_t BASIC_INPUT_TICK             = 0x005F30; // stolen = 16 bytes (i_input::tick(inp, float dt))
 
     // basic_sound.codelib (keep XAudio2 active & fed real frame dt during Deployment, Pause & wait frames)
-    constexpr uintptr_t BASIC_SOUND_ON_ACTIVATE      = 0x014E10; // stolen = 16 bytes (i_audioman::on_activate(this, bool active))
-    constexpr uintptr_t BASIC_SOUND_TICK             = 0x014EA0; // stolen = 14 bytes (i_audioman::tick(this, float dt))
+    constexpr uintptr_t BASIC_SOUND_ON_ACTIVATE      = 0x015030; // stolen = 16 bytes (i_audioman::on_activate(this, bool active))
+    constexpr uintptr_t BASIC_SOUND_TICK             = 0x0150C0; // stolen = 14 bytes (i_audioman::tick(this, float dt))
 
     // adv_physic.codelib
-    constexpr uintptr_t PHYSIC_HUMAN_VOICE_TICK   = 0x0BC9D0; // stolen = 18 bytes (cosmetic soldier voice barks)
-    constexpr uintptr_t PHYSIC_SET_ORDERED        = 0x120DF0; // unit vt[0x5A0](on): +0x782 "ordered by the player"
-    constexpr uintptr_t PHYSIC_SET_ORDERED_VTABLES[] = {0x1BD6B0, 0x1C00A8, 0x1C0670, 0x1C0C38, 0x1C1540}; // every class using it
-    constexpr size_t    PHYSIC_HUMAN_OFF_LCG      = 0x4BB0;   // soldier main simulation LCG state0
-    constexpr uintptr_t PHYSIC_HUMAN_SWAY_TICK    = 0x0B95B0; // stolen = 15 bytes; close-up pose sway, 50 m camera check (hum, dt)
-    constexpr uintptr_t PHYSIC_VEHICLE_WHEEL_FX   = 0x152360; // stolen = 15 bytes; per-wheel dust/dirt/track effects (vehicle, dt)
-    constexpr uintptr_t PHYSIC_WHEEL_DUST         = 0x15C8F0; // stolen = 19 bytes; one wheel, feeds the vehicle's sight-blocking dust
+    constexpr uintptr_t PHYSIC_HUMAN_VOICE_TICK   = 0x0C3440; // stolen = 16 bytes (cosmetic soldier voice barks)
+    constexpr uintptr_t PHYSIC_SET_ORDERED        = 0x12C3B0; // unit vt[0x5A0](on): +0x782 "ordered by the player"
+    constexpr uintptr_t PHYSIC_SET_ORDERED_VTABLES[] = {0x1D3A08, 0x1D6748, 0x1D6D10, 0x1D72D8, 0x1D7BE0}; // every class using it
+    constexpr size_t    PHYSIC_HUMAN_OFF_LCG      = 0x4C60;   // soldier main simulation LCG state0
+    constexpr uintptr_t PHYSIC_HUMAN_SWAY_TICK    = 0x0BFD80; // stolen = 15 bytes; close-up pose sway, 50 m camera check (hum, dt)
+    constexpr uintptr_t PHYSIC_VEHICLE_WHEEL_FX   = 0x165540; // stolen = 15 bytes; per-wheel dust/dirt/track effects (vehicle, dt)
+    constexpr uintptr_t PHYSIC_WHEEL_DUST         = 0x16FAD0; // stolen = 21 bytes; one wheel, feeds the vehicle's sight-blocking dust
     constexpr size_t    WHEEL_OFF_POS = 0x30, WHEEL_OFF_VEHICLE = 0x138;
     constexpr size_t    PHYSIC_VEHICLE_OFF_LCG    = 0xBD4;    // vehicle main simulation LCG state0
 
     // adv_game.codelib
-    constexpr uintptr_t GAME_SQUAD_VOICE_TICK     = 0x06F820; // stolen = 15 bytes (cosmetic squad voice banter)
+    constexpr uintptr_t GAME_SQUAD_VOICE_TICK     = 0x06FF20; // stolen = 15 bytes (cosmetic squad voice banter)
     constexpr size_t    GAME_DIVISIONS_OFF_LCG    = 0x0308;   // i_divisions main simulation LCG state0
-    constexpr uintptr_t GAME_PILEFF_TICK          = 0x0FC1D0; // stolen = 17 bytes (i_pileff::tick - per-frame track link clear)
-    constexpr uintptr_t GAME_ANIMCH_UPDATE        = 0x10C7A0; // stolen = 16 bytes (zero camera LOD pose period)
-    constexpr uintptr_t GAME_AIMAP_THREAD_PROC    = 0x116C70; // _beginthreadex -> 0 forces sync main-thread fallback
-    constexpr uintptr_t GAME_PATH_THREAD_ENTRY    = 0x169270; // captures PathManager* + thread ID for lockstep barrier
-    constexpr uintptr_t GAME_PATH_SLEEP_RET_MID1  = 0x165D74; // return addr of mid-pass Sleep() (long branch)
-    constexpr uintptr_t GAME_PATH_SLEEP_RET_MID2  = 0x165DAA; // return addr of mid-pass Sleep() (short branch)
-    constexpr uintptr_t GAME_PATH_SLEEP_RET_PASS  = 0x165F80; // return addr of end-of-pass Sleep() in Path thread
+    constexpr uintptr_t GAME_PILEFF_TICK          = 0x0FE630; // stolen = 16 bytes (i_pileff::tick - per-frame track link clear)
+    constexpr uintptr_t GAME_ANIMCH_UPDATE        = 0x10FDE0; // stolen = 16 bytes (zero camera LOD pose period)
+    constexpr uintptr_t GAME_AIMAP_THREAD_PROC    = 0x11A3F0; // _beginthreadex -> 0 forces sync main-thread fallback
+    constexpr uintptr_t GAME_PATH_THREAD_ENTRY    = 0x16F850; // captures PathManager* + thread ID for lockstep barrier
+    constexpr uintptr_t GAME_PATH_SLEEP_RET_MID1  = 0x16C34C; // return addr of mid-pass Sleep() (long branch)
+    constexpr uintptr_t GAME_PATH_SLEEP_RET_MID2  = 0x16C382; // return addr of mid-pass Sleep() (short branch)
+    constexpr uintptr_t GAME_PATH_SLEEP_RET_PASS  = 0x16C567; // return addr of end-of-pass Sleep() in Path thread
 
     // adv_interf.codelib
-    constexpr uintptr_t INTERF_ISSUE_BG_ORDER     = 0x13FA0; // stolen = 16 bytes
-    constexpr uintptr_t INTERF_ISSUE_ORDER        = 0x143E0; // stolen = 17 bytes
-    constexpr uintptr_t INTERF_SERIALIZE_ORDER    = 0x14520; // void (intereff, play_snd, ord, units, mods, f1, f2)
-    constexpr uintptr_t INTERF_ORDER_PATHS        = 0x1FEC0; // stolen = 15; void (intereff): rebuilds the drawn order paths
+    constexpr uintptr_t INTERF_ISSUE_BG_ORDER     = 0x14220; // stolen = 16 bytes
+    constexpr uintptr_t INTERF_ISSUE_ORDER        = 0x14660; // stolen = 17 bytes
+    constexpr uintptr_t INTERF_SERIALIZE_ORDER    = 0x147A0; // void (intereff, play_snd, ord, units, mods, f1, f2)
+    constexpr uintptr_t INTERF_ORDER_PATHS        = 0x20400; // stolen = 15; void (intereff): rebuilds the drawn order paths
     constexpr size_t    INTERF_OFF_PATHS_ID       = 0x364;   // int[2] drawing ids, -1 until the battle interface exists
     constexpr size_t    INTERF_OFF_PATHS_FLIP     = 0x398;   // bit 0 selects the id in use
-    constexpr uintptr_t INTERF_REPLAY_EVENT       = 0x14800; // void (intereff, const void* data, uint32_t size)
-    constexpr uintptr_t INTERF_SERIALIZE_PHASE    = 0x15090; // void (intereff, uint8_t is_end_placement)
-    constexpr uintptr_t INTERF_DO_END_PLACEMENT   = 0x154F0; // stolen = 16 bytes
-    constexpr uintptr_t INTERF_DO_START_BATTLE    = 0x15580; // stolen = 16 bytes
-    constexpr uintptr_t INTERF_UPDATE_AUDIO_FADE  = 0x28BB0; // void (intereff) -> syncs i_audioman->set_fade_rate(+1/-1)
-    constexpr uintptr_t INTERF_UI_TIMER_TICK      = 0x44230; // stolen = 16 bytes (pause menu & binocular/HUD dt update)
-    constexpr uintptr_t INTERF_FRAME_UPDATE       = 0x545B0; // stolen = 18 bytes (guaranteed Frame-1 capture)
-    constexpr uintptr_t INTERF_MAPEFF_TICK        = 0x5F090; // stolen = 15 bytes (i_mapeff::tick(map, float dt))
+    constexpr uintptr_t INTERF_REPLAY_EVENT       = 0x14A80; // void (intereff, const void* data, uint32_t size)
+    constexpr uintptr_t INTERF_SERIALIZE_PHASE    = 0x155A0; // void (intereff, uint8_t is_end_placement)
+    constexpr uintptr_t INTERF_DO_END_PLACEMENT   = 0x15A10; // stolen = 16 bytes
+    constexpr uintptr_t INTERF_DO_START_BATTLE    = 0x15AA0; // stolen = 16 bytes
+    constexpr uintptr_t INTERF_UPDATE_AUDIO_FADE  = 0x290F0; // void (intereff) -> syncs i_audioman->set_fade_rate(+1/-1)
+    constexpr uintptr_t INTERF_UI_TIMER_TICK      = 0x44840; // stolen = 16 bytes (pause menu & binocular/HUD dt update)
+    constexpr uintptr_t INTERF_FRAME_UPDATE       = 0x54C20; // stolen = 18 bytes (guaranteed Frame-1 capture)
+    constexpr uintptr_t INTERF_MAPEFF_TICK        = 0x5F8B0; // stolen = 15 bytes (i_mapeff::tick(map, float dt))
 
     constexpr size_t    INTERF_OFF_CAMERA         = 0x1F8; // i_camera*  (vt[0x28]=eye_pos, vt[0x90]=view_proj 4x4)
     constexpr size_t    INTERF_OFF_MAPEFF         = 0x258; // i_mapeff*  (vt[0x20]=is_2d_map_open)

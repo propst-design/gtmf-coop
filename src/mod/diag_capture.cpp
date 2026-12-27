@@ -27,7 +27,7 @@ struct RngNode { // MSVC std::map node, see HANDBOOK 2.3
 };
 struct RngRaw { char name[40]; uint32_t code; uint32_t s[4]; };
 
-constexpr uint32_t MAX_RNG = 4096, MAX_OBJ = 8192;
+constexpr uint32_t MAX_RNG = 16384, MAX_OBJ = 8192;
 RngRaw   g_rng_raw[MAX_RNG];
 Entry    g_obj_raw[MAX_OBJ];
 
@@ -73,12 +73,12 @@ int seh_read_rng(void* objman) {
 void read_object(void* obj, uint8_t kind, uint32_t squad, Entry& e) { // caller holds SEH
     auto vt = *reinterpret_cast<void***>(obj);
     using Vec_t = const uint32_t*(__fastcall*)(void*);
-    using Flag_t = uint8_t(__fastcall*)(void*);
+    using Effect_t = float(__fastcall*)(void*);
     memset(&e, 0, sizeof(e));
     e.kind = kind;
     e.id = *reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(obj) + 0x70);
     e.aux = squad;
-    e.alive = reinterpret_cast<Flag_t>(vt[0xD0 / 8])(obj) ? 1 : 0;
+    e.alive = reinterpret_cast<Effect_t>(vt[0x180 / 8])(obj) > 0.0f ? 1 : 0; // vt[0xD0] only says "is a soldier"
     if (const uint32_t* p = reinterpret_cast<Vec_t>(vt[0x58 / 8])(obj)) memcpy(e.v, p, 12);
     if (const uint32_t* d = reinterpret_cast<Vec_t>(vt[0x48 / 8])(obj)) memcpy(e.v + 3, d, 12);
 }

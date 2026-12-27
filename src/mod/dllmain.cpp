@@ -4,6 +4,7 @@
 #include "lockstep.h"
 #include "overlay.h"
 #include "plugin_host.h"
+#include "self_test.h"
 
 #include <windows.h>
 #include <thread>
@@ -77,13 +78,14 @@ void bootstrap_worker() {
         gtmf::engine::ensure_late_module_hooks();
         gtmf::overlay::ensure_hwnd_tracked_early();
         gtmf::engine::poll_background_actions();
+        SELF_TEST(poll(slot, is_tacgame));
         Sleep(50);
     }
 }
 
 } // namespace
 
-BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
+BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinst);
 
@@ -97,6 +99,9 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
     } else if (reason == DLL_PROCESS_DETACH) {
         g_running.store(false);
         if (g_init_thread.joinable()) g_init_thread.detach();
+        // The process is ending: d3d11.dll is already unloaded, so releasing our graphics objects would jump into it.
+        // Windows takes everything back by itself.
+        if (reserved) return TRUE;
         gtmf::coop::LockstepManager::instance().shutdown();
         gtmf::overlay::shutdown();
         gtmf::engine::remove_all_hooks();

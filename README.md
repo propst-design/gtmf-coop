@@ -65,16 +65,17 @@ Both players share command of the same side vs. AI, have completely independent 
 
 ## Known Issues
 
-*Last updated for v0.5.0.*
+*Last updated for v0.6.0 (Dec 27 2026 game version; not released yet).*
 
 **Current limits**
 - **Two-PC testing is thin, but it does work.** On v0.4.7, two players on separate PCs played for about 10 minutes in sync before a desync, which was traced to a bug in how orders were shared and fixed in v0.4.8. v0.4.8 itself has only been tested with two copies of the game on one PC so far.
 - **Long battles, heavy losses and aircraft** have had little testing.
 - **A desynced battle cannot recover.** Save the desync reports, then start a new battle.
 - **Avoid pausing if you can.** In another two-PC battle on v0.4.7, the game desynced at the moment it was unpaused, after about 6 minutes of fighting. v0.4.8 fixes the likely cause, but that is not proven.
+- **v0.6.0 has only been tested with two copies of the game on one PC.** It now runs battles in the deterministic mode the game gained on Dec 27 2026, and fixes a game bug that let orders without options (speed, formation) behave differently on the two PCs.
 
 **Common mistakes**
-- **Different versions:** both players need the same co-op version. v0.4.8 cannot connect to older ones.
+- **Different versions:** both players need the same co-op version. v0.6.0 cannot connect to older ones.
 - **Different mods or settings:** both should match before you start. The co-op menu warns about differences, and since v0.4.9 it also compares the files inside each addon and DLL mods, and names what differs. It does not compare mods' `.ini` settings. Matching mods can still desync: most community mods have not been tested in co-op.
 - **Dragging squads in deployment:** dragging does nothing. Select a squad or platoon, then **right-click** a square in your own zone. Blue squares are the enemy's zone. If right-clicking does nothing, press `M` once.
 - **`SQUADS DIFFER`:** do not start anyway. Move the squads concerned, or restart the battle.
@@ -104,9 +105,11 @@ build.bat
 
 Outputs `dinput8.dll` and `gtmf_coop_bridge.exe` into `gtmf_coop\build\` and copies them into the parent game root folder.
 
+`build.bat --no-install` builds without touching the game folder. `build.bat --self-test` builds a version into `build\selftest\` that plays by itself (orders, pauses and speed changes) for sync tests; never give that one to players.
+
 ---
 
-**Different CPUs:** the game uses fast approximate maths instructions whose results differ between AMD and Intel. In co-op, the mod replaces all 625 of them in the battle code with exact maths, so both PCs calculate the same battle. This happens in memory only; no game file changes.
+**Different CPUs:** the game uses fast approximate maths instructions whose results differ between AMD and Intel. In co-op, the mod replaces all 626 of them in the battle code with exact maths, so both PCs calculate the same battle. This happens in memory only; no game file changes.
 
 ## Configuration (`gtmf_coop.ini`)
 

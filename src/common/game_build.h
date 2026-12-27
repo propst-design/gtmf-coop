@@ -13,17 +13,19 @@ struct ModuleStamp {
     uint32_t    stamp; // IMAGE_FILE_HEADER::TimeDateStamp
 };
 
-// GRAVITECH3 6.02, Build Dec 18 2026 16:03:54. Update together with the RVAs.
-inline constexpr const char* kSupportedBuild = "6.02 (Dec 18 2026)";
+// GRAVITECH3 build Dec 27 2026 (Steam build 27711207). Update together with the RVAs AND struct offsets.
+inline constexpr const char* kSupportedBuild = "Dec 27 2026 (Steam build 27711207)";
 inline constexpr ModuleStamp kSupported[] = {
-    {"base_shell.codelib",   0x6B253D6F},
-    {"base_main.codelib",    0x6B253D4B},
-    {"basic_render.codelib", 0x6B253D30},
-    {"basic_game.codelib",   0x6B253E06},
-    {"adv_render.codelib",   0x6B253D48},
-    {"adv_game.codelib",     0x6B253E19},
-    {"adv_opgame.codelib",   0x6B253DF7},
-    {"adv_qbattle.codelib",  0x6B253DC6},
+    {"base_shell.codelib",   0x6B3044A6},
+    {"base_main.codelib",    0x6B304497},
+    {"basic_render.codelib", 0x6B30446E},
+    {"basic_game.codelib",   0x6B304559},
+    {"adv_render.codelib",   0x6B30447B},
+    {"adv_physic.codelib",   0x6B304534},
+    {"adv_interf.codelib",   0x6B304516},
+    {"adv_game.codelib",     0x6B304576},
+    {"adv_opgame.codelib",   0x6B304567},
+    {"adv_qbattle.codelib",  0x6B30450D},
 };
 
 // Returns 0 if `image` does not start with a PE header.

@@ -23,10 +23,10 @@ struct Element { // tree+0x120, stride 0x38
 };
 static_assert(sizeof(Element) == 0x38 && offsetof(Element, removed) == 0x30, "engine element layout");
 
-constexpr uintptr_t RVA_NEIGHBOUR_OBJECTS = 0x41500; // vt+0x40
-constexpr uintptr_t RVA_NEIGHBOUR_IDS     = 0x41790; // vt+0x68
-constexpr uintptr_t RVA_IN_CIRCLE         = 0x41A90; // vt+0x48
-constexpr uintptr_t RVA_ALONG_SEGMENT     = 0x42A00; // vt+0x50
+constexpr uintptr_t RVA_NEIGHBOUR_OBJECTS = 0x42FE0; // vt+0x40
+constexpr uintptr_t RVA_NEIGHBOUR_IDS     = 0x43270; // vt+0x68
+constexpr uintptr_t RVA_IN_CIRCLE         = 0x43570; // vt+0x48
+constexpr uintptr_t RVA_ALONG_SEGMENT     = 0x444E0; // vt+0x50
 
 hook::InlineHook g_objects, g_ids, g_circle, g_segment;
 

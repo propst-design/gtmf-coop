@@ -6,7 +6,16 @@ if errorlevel 1 (
     exit /b 1
 )
 
+rem --no-install: build only, leave the game folder alone.  --self-test: also adds the automated test hooks (never install or ship that one).
+set INSTALL=1
+set TESTDEF=
+if /i "%~1"=="--no-install" set INSTALL=0
+if /i "%~1"=="--self-test" set INSTALL=0
+if /i "%~1"=="--self-test" set TESTDEF=/DGTMF_COOP_SELFTEST
+set OUT=build
+if defined TESTDEF set OUT=build\selftest
 if not exist build mkdir build
+if not exist %OUT% mkdir %OUT%
 
 echo [0/2] Building and running desync diagnostics test...
 cl /nologo /std:c++17 /O2 /MD /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /Fo:build\ /Fe:build\diag_test.exe tests\diag_test.cpp
@@ -23,9 +32,14 @@ if errorlevel 1 exit /b 1
 build\mod_content_test.exe
 if errorlevel 1 exit /b 1
 
+cl /nologo /std:c++17 /O2 /MD /EHsc /W3 /Fo:build\ /Fe:build\launch_args_test.exe tests\launch_args_test.cpp
+if errorlevel 1 exit /b 1
+build\launch_args_test.exe
+if errorlevel 1 exit /b 1
+
 echo [1/2] Compiling dinput8.dll (GTMF Co-op Mod)...
-cl /nologo /std:c++17 /O2 /MD /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /LD ^
-   /Fo:build\ /Fe:build\dinput8.dll ^
+cl /nologo /std:c++17 /O2 /MD /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS %TESTDEF% /LD ^
+   /Fo:%OUT%\ /Fe:%OUT%\dinput8.dll ^
    src\common\log.cpp ^
    src\common\hook.cpp ^
    src\mod\dinput8_proxy.cpp ^
@@ -39,7 +53,7 @@ cl /nologo /std:c++17 /O2 /MD /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS /LD ^
    src\mod\clean_memory.cpp ^
    src\mod\tree_order.cpp ^
    src\mod\smoke_sync.cpp ^
-   src\mod\shared_camera.cpp src\mod\aircraft_order.cpp src\mod\track_belt.cpp ^
+   src\mod\shared_camera.cpp src\mod\order_defaults.cpp src\mod\self_test.cpp src\mod\track_belt.cpp ^
    src\mod\approx_math.cpp ^
    src\mod\engine_hooks.cpp ^
    src\mod\overlay.cpp ^
@@ -49,11 +63,16 @@ if errorlevel 1 exit /b 1
 
 echo [2/2] Compiling gtmf_coop_bridge.exe (Host/Client WAN/LAN Broker)...
 cl /nologo /std:c++17 /O2 /MD /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS ^
-   /Fo:build\ /Fe:build\gtmf_coop_bridge.exe ^
+   /Fo:%OUT%\ /Fe:%OUT%\gtmf_coop_bridge.exe ^
    src\common\log.cpp ^
    src\bridge\main.cpp ^
    /link ws2_32.lib
 if errorlevel 1 exit /b 1
+
+if "%INSTALL%"=="0" (
+    echo [OK] Built in %OUT%, game folder left alone.
+    exit /b 0
+)
 
 copy /Y build\dinput8.dll ..\dinput8.dll >nul
 copy /Y build\gtmf_coop_bridge.exe ..\gtmf_coop_bridge.exe >nul

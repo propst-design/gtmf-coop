@@ -1,5 +1,6 @@
 #include "shared_camera.h"
 #include "lockstep.h"
+#include "self_test.h"
 #include "../common/hook.h"
 #include "../common/log.h"
 #include <windows.h>
@@ -12,13 +13,13 @@ VisibleFn  real_visible  = nullptr;
 
 namespace {
 
-constexpr uintptr_t RVA_CAMERA_VTABLE = 0xEC9B0, RVA_DISTANCE = 0x43D50, RVA_VISIBLE = 0x45230; // basic_render
+constexpr uintptr_t RVA_CAMERA_VTABLE = 0xED9D0, RVA_DISTANCE = 0x43F80, RVA_VISIBLE = 0x45460; // basic_render
 constexpr size_t    SLOT_DISTANCE = 0xD0, SLOT_VISIBLE = 0xD8;
-constexpr uintptr_t RVA_SCENE_VTABLE = 0xBF530, RVA_DRAWN = 0x432B0, RVA_DETAIL = 0x45F20; // adv_render i_scenecplx
+constexpr uintptr_t RVA_SCENE_VTABLE = 0xC0580, RVA_DRAWN = 0x43EF0, RVA_DETAIL = 0x46B60; // adv_render i_scenecplx
 constexpr size_t    SLOT_DRAWN = 0x40, SLOT_DETAIL = 0x48;
-constexpr uintptr_t RVA_EFFECTS_VTABLE = 0xBF308, RVA_NEAR = 0x348A0; // adv_render i_sre
+constexpr uintptr_t RVA_EFFECTS_VTABLE = 0xC0358, RVA_NEAR = 0x350F0; // adv_render i_sre
 constexpr size_t    SLOT_NEAR = 0x80;
-constexpr uintptr_t RVA_BURNING_BEGIN = 0x174B40, RVA_BURNING_END = 0x175EB5; // adv_physic: a vehicle's smoke and fire
+constexpr uintptr_t RVA_BURNING_BEGIN = 0x1880E0, RVA_BURNING_END = 0x189646; // adv_physic: a vehicle's smoke and fire
 constexpr float     SHARED_DISTANCE = 20.0f; // closer than every pose limit in adv_physic (28, 40, 50, 60, 80 m)
 
 uintptr_t g_table = 0, g_scene = 0, g_effects = 0, g_units_begin = 0, g_units_end = 0;
@@ -29,7 +30,7 @@ bool shared(const void* caller) {
 }
 
 float __fastcall Detour_Distance(void* camera, const float* point) {
-    return shared(_ReturnAddress()) ? SHARED_DISTANCE : real_distance(camera, point);
+    return shared(_ReturnAddress()) ? SHARED_DISTANCE : real_distance(camera, point) + SELF_TEST_FAR;
 }
 
 int __fastcall Detour_Visible(void* camera, const float* point, float radius) {

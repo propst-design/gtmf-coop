@@ -1,4 +1,6 @@
 #include "engine_hooks.h"
+#include "self_test.h"
+#include "../common/launch_args.h"
 #include "lockstep.h"
 #include "diag_capture.h"
 #include "overlay.h"
@@ -8,7 +10,7 @@
 #include "smooth_units.h"
 #include "tree_order.h"
 #include "smoke_sync.h"
-#include "aircraft_order.h"
+#include "order_defaults.h"
 #include "track_belt.h"
 #include "shared_camera.h"
 #include "clean_memory.h"
@@ -62,69 +64,43 @@ struct CodePatch {
 };
 
 CodePatch g_physic_ptrhash_patches[] = {
-    { // adv_physic+0x031F63: vehicle & human target-dir angle jitter (shr rcx,4 -> mov ecx,[rcx+0x70])
-        0x031F63, 11,
-        { 0x48,0xC1,0xE9,0x04, 0x44,0x69,0xC1,0xB1,0x79,0x37,0x9E },
-        { 0x8B,0x49,0x70,      0x44,0x69,0xC1,0xB1,0x79,0x37,0x9E, 0x90 },
-        {}, false, "adv_physic+0x031F63 (unit angle jitter)"
-    },
-    { // adv_physic+0x110A4B: human AI hash (mov rax,rbx; xorps; shr rax,4 -> mov eax,[rbx+0x70])
-        0x110A4B, 16,
+    { // adv_physic+0x11BEFD: human AI hash (mov rax,rbx; xorps; shr rax,4 -> mov eax,[rbx+0x70])
+        0x11BEFD, 16,
         { 0x48,0x8B,0xC3, 0x0F,0x57,0xC0, 0x48,0xC1,0xE8,0x04, 0x69,0xC8,0xB1,0x79,0x37,0x9E },
         { 0x8B,0x43,0x70, 0x0F,0x57,0xC0, 0x69,0xC8,0xB1,0x79,0x37,0x9E, 0x90,0x90,0x90,0x90 },
-        {}, false, "adv_physic+0x110A4B (human hash #1)"
+        {}, false, "adv_physic+0x11BEFD (human hash #1)"
     },
-    { // adv_physic+0x1114B9: human AI hash (mov rax,r9; shr rax,4 -> mov eax,[r9+0x70])
-        0x1114B9, 13,
+    { // adv_physic+0x11C969: human AI hash (mov rax,r9; shr rax,4 -> mov eax,[r9+0x70])
+        0x11C969, 13,
         { 0x49,0x8B,0xC1, 0x48,0xC1,0xE8,0x04, 0x69,0xD0,0xB1,0x79,0x37,0x9E },
         { 0x41,0x8B,0x41,0x70, 0x69,0xD0,0xB1,0x79,0x37,0x9E, 0x90,0x90,0x90 },
-        {}, false, "adv_physic+0x1114B9 (human hash #2)"
-    },
-    { // adv_physic+0x0CE3CB: human/unit low-32 ptr hash (imul eax,edi -> imul eax,[rdi+0x70])
-        0x0CE3CB, 14,
-        { 0x69,0xC7,0xB1,0x79,0x37,0x9E, 0x33,0xC8, 0x81,0xF1,0xAB,0xC3,0xE2,0x52 },
-        { 0x69,0x47,0x70,0xB1,0x79,0x37,0x9E, 0x35,0xAB,0xC3,0xE2,0x52, 0x33,0xC8 },
-        {}, false, "adv_physic+0x0CE3CB (unit hash #3)"
-    },
-    { // adv_physic+0x0E7F39: human/unit low-32 ptr hash (imul ecx,ebx -> imul eax,[rbx+0x70])
-        0x0E7F39, 14,
-        { 0x69,0xCB,0xB1,0x79,0x37,0x9E, 0x81,0xF1,0xDE,0x22,0x1D,0xB5, 0x8B,0xC1 },
-        { 0x69,0x43,0x70,0xB1,0x79,0x37,0x9E, 0x35,0xDE,0x22,0x1D,0xB5, 0x8B,0xC8 },
-        {}, false, "adv_physic+0x0E7F39 (unit hash #4)"
-    },
-    { // Two vehicles about to collide: the bigger one keeps going, and within 20% the one at the higher ADDRESS does
-      // (cmp rdi,rbx; seta al -> compare creation ids, then share the epilogue at 0x04D258)
-        0x04D263, 11,
-        { 0x48,0x3B,0xFB, 0x0F,0x97,0xC0, 0x48,0x8B,0x5C,0x24,0x30 },
-        { 0x8B,0x47,0x70, 0x3B,0x43,0x70, 0x0F,0x97,0xC0, 0xEB,0xEA },
-        {}, false, "adv_physic+0x04D263 (which vehicle gives way)"
+        {}, false, "adv_physic+0x11C969 (human hash #2)"
     },
     // Gameplay decisions the engine takes from the distance to the LOCAL camera, which differs between the two PCs.
     { // climbing into a vehicle: over 1000 m away the soldier skips the animation -> always animate
-        0x0D17D2, 9, { 0x0F,0x2F,0x05,0x8F,0x6A,0x0F,0x00, 0x76,0x13 }, { 0x0F,0x2F,0x05,0x8F,0x6A,0x0F,0x00, 0xEB,0x13 },
-        {}, false, "adv_physic+0x0D17D2 (boarding ignores the camera)"
+        0xDACF7, 9, { 0x0F,0x2F,0x05,0xCA,0x3E,0x10,0x00,0x76,0x13 }, { 0x0F,0x2F,0x05,0xCA,0x3E,0x10,0x00,0xEB,0x13 },
+        {}, false, "adv_physic+0xDACF7 (boarding ignores the camera)"
     },
     { // climbing out: over 1000 m away the soldier is put on the ground at once -> always animate
-        0x0D2D10, 9, { 0x0F,0x2F,0x05,0x51,0x55,0x0F,0x00, 0x76,0x13 }, { 0x0F,0x2F,0x05,0x51,0x55,0x0F,0x00, 0xEB,0x13 },
-        {}, false, "adv_physic+0x0D2D10 (dismounting ignores the camera)"
+        0xDC225, 9, { 0x0F,0x2F,0x05,0x9C,0x29,0x10,0x00,0x76,0x13 }, { 0x0F,0x2F,0x05,0x9C,0x29,0x10,0x00,0xEB,0x13 },
+        {}, false, "adv_physic+0xDC225 (dismounting ignores the camera)"
     },
     // Aircraft beyond the map edge go home or leave only when the camera is over 3000 m away -> always treat it as far.
     {
-        0x15F6A3, 9, { 0x0F,0x2F,0x05,0xFE,0x8B,0x06,0x00, 0x77,0x1D }, { 0x0F,0x2F,0x05,0xFE,0x8B,0x06,0x00, 0xEB,0x1D },
-        {}, false, "adv_physic+0x15F6A3 (aircraft at base ignores the camera)"
+        0x1728BC, 9, { 0x0F,0x2F,0x05,0x45,0xC3,0x06,0x00,0x77,0x1D }, { 0x0F,0x2F,0x05,0x45,0xC3,0x06,0x00,0xEB,0x1D },
+        {}, false, "adv_physic+0x1728BC (aircraft at base ignores the camera)"
     },
     {
-        0x15FA6E, 9, { 0x0F,0x2F,0x05,0x33,0x88,0x06,0x00, 0x76,0x08 }, { 0x0F,0x2F,0x05,0x33,0x88,0x06,0x00, 0x90,0x90 },
-        {}, false, "adv_physic+0x15FA6E (aircraft presence ignores the camera)"
+        0x172C78, 9, { 0x0F,0x2F,0x05,0x89,0xBF,0x06,0x00,0x76,0x08 }, { 0x0F,0x2F,0x05,0x89,0xBF,0x06,0x00,0x90,0x90 },
+        {}, false, "adv_physic+0x172C78 (aircraft presence ignores the camera)"
     },
     {
-        0x161125, 9, { 0x0F,0x2F,0x05,0x7C,0x71,0x06,0x00, 0x77,0x18 }, { 0x0F,0x2F,0x05,0x7C,0x71,0x06,0x00, 0xEB,0x18 },
-        {}, false, "adv_physic+0x161125 (aircraft going home ignores the camera)"
+        0x17400F, 9, { 0x0F,0x2F,0x05,0xF2,0xAB,0x06,0x00,0x77,0x18 }, { 0x0F,0x2F,0x05,0xF2,0xAB,0x06,0x00,0xEB,0x18 },
+        {}, false, "adv_physic+0x17400F (aircraft going home ignores the camera)"
     },
     {
-        0x1612BE, 13, { 0x0F,0x2F,0x05,0xE3,0x6F,0x06,0x00, 0x0F,0x87,0xCA,0x01,0x00,0x00 },
-        { 0x0F,0x2F,0x05,0xE3,0x6F,0x06,0x00, 0x90,0xE9,0xCA,0x01,0x00,0x00 },
-        {}, false, "adv_physic+0x1612BE (aircraft leaving ignores the camera)"
+        0x1741A2, 13, { 0x0F,0x2F,0x05,0x5F,0xAA,0x06,0x00,0x0F,0x87,0xCA,0x01,0x00,0x00 }, { 0x0F,0x2F,0x05,0x5F,0xAA,0x06,0x00,0x90,0xE9,0xCA,0x01,0x00,0x00 },
+        {}, false, "adv_physic+0x1741A2 (aircraft leaving ignores the camera)"
     },
 };
 
@@ -169,42 +145,12 @@ void remove_physic_ptrhash_patches() {
     }
 }
 
-// While a battle loads, adv_game+0x14C98F restores a saved squad layout (config\\tacplc_image.cfgpack) and skips automatic
-// placement if that works. The file is left over from an earlier battle and only the opgame menu clears it, so one PC can
-// have it and the other not. Co-op always places automatically: `call [rdx+0x290]` -> `xor eax,eax` ("nothing restored").
-// The layout sent at battle start goes through another call site and is not affected.
-constexpr uintptr_t GAME_SAVED_LAYOUT_CALL = 0x14C98F;
-const uint8_t SAVED_LAYOUT_CALL[8]    = { 0xFF,0x92,0x90,0x02,0x00,0x00, 0x84,0xC0 };
-const uint8_t SAVED_LAYOUT_SKIPPED[8] = { 0x31,0xC0,0x90,0x90,0x90,0x90, 0x84,0xC0 };
-uint8_t* g_saved_layout_patch = nullptr;
-
-bool swap_code(uint8_t* dst, const uint8_t (&from)[8], const uint8_t (&to)[8]) {
-    DWORD old_prot = 0;
-    if (memcmp(dst, from, 8) != 0 || !VirtualProtect(dst, 8, PAGE_EXECUTE_READWRITE, &old_prot)) return false;
-    memcpy(dst, to, 8);
-    VirtualProtect(dst, 8, old_prot, &old_prot);
-    FlushInstructionCache(GetCurrentProcess(), dst, 8);
-    return true;
-}
-
-void ignore_saved_layout() {
-    HMODULE game = GetModuleHandleA("adv_game.codelib");
-    if (g_saved_layout_patch || !game) return;
-    uint8_t* dst = reinterpret_cast<uint8_t*>(game) + GAME_SAVED_LAYOUT_CALL;
-    if (swap_code(dst, SAVED_LAYOUT_CALL, SAVED_LAYOUT_SKIPPED)) g_saved_layout_patch = dst;
-    LOG_INFO("Leftover squad layouts are ignored in co-op: %s", g_saved_layout_patch ? "on" : "OFF (byte mismatch)");
-}
-
-void restore_saved_layout() {
-    if (g_saved_layout_patch) swap_code(g_saved_layout_patch, SAVED_LAYOUT_SKIPPED, SAVED_LAYOUT_CALL);
-    g_saved_layout_patch = nullptr;
-}
-
 // Inline hooks
 hook::InlineHook g_hk_threadpool_init;
 hook::InlineHook g_hk_set_seed;
 hook::InlineHook g_hk_ctrltimer_tick;
 hook::InlineHook g_hk_read_track_frame;
+hook::InlineHook g_hk_track_start;
 hook::InlineHook g_hk_issue_order;
 hook::InlineHook g_hk_issue_bg_order;
 hook::InlineHook g_hk_end_placement;
@@ -1189,7 +1135,7 @@ bool should_swallow_alt_ping_msg(UINT msg) {
 // Steam-Overlay-safe class WndProc wrapper installed at RegisterClassExA time (zero GWLP_WNDPROC mutation!)
 LRESULT CALLBACK Detour_GameClassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     // Capture main game HWND during CreateWindowExA's synchronous WM_NCCREATE/WM_CREATE/WM_SIZE so
-    // Detour_MainGetForegroundWindow() is ALREADY active before base_main!0x202DA checks focus!
+    // Detour_MainGetForegroundWindow() is ALREADY active before base_main!0x2A5DA checks focus!
     if (!g_game_hwnd.load() && hwnd && GetParent(hwnd) == nullptr &&
         (msg == WM_NCCREATE || msg == WM_CREATE || msg == WM_SIZE)) {
         g_game_hwnd.store(hwnd);
@@ -1423,8 +1369,8 @@ BOOL WINAPI Detour_BaseMainQPC(LARGE_INTEGER* out) {
         coop::LockstepManager::instance().is_lockstep_active() &&
         g_base_main && out) {
         uintptr_t rva = reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_base_main;
-        if ((rva >= 0x13E00 && rva < 0x14550) || (rva >= 0x09E00 && rva < 0x0A400)) {
-            if (rva >= 0x13E00 && rva < 0x14550) {
+        if ((rva >= 0x1E400 && rva < 0x1EB50) || (rva >= 0x0E530 && rva < 0x0EBC0)) {
+            if (rva >= 0x1E400 && rva < 0x1EB50) {
                 uint32_t h = g_pipe_qpc_hits.fetch_add(1);
                 if (h == 0) {
                     LOG_INFO("Intercepted live base_main i_pipeline 30ms QPC time-slicer at +0x%llX!",
@@ -1482,7 +1428,7 @@ using Sleep_t = void(WINAPI*)(DWORD);
 Sleep_t g_orig_AdvGameSleep = nullptr;
 
 using MsvcpQpc_t = int64_t(__cdecl*)();
-constexpr uintptr_t GAME_PATH_STOP_WAIT_RET = 0x163D73;
+constexpr uintptr_t GAME_PATH_STOP_WAIT_RET = 0x16A2A3;
 MsvcpQpc_t g_orig_AdvGameMsvcpQpc = nullptr;
 MsvcpQpc_t g_orig_AdvPhysicMsvcpQpc = nullptr;
 MsvcpQpc_t g_orig_BasicGameMsvcpQpc = nullptr;
@@ -1778,13 +1724,13 @@ void __fastcall Detour_CtrltimerRecordEvent(void* ct, const void* data, uint32_t
 }
 
 // Opening the in-game menu (adv_interf+0x289C0) pauses the battle; this is the address that call returns to.
-constexpr uintptr_t INTERF_MENU_PAUSE_RET = 0x28A21;
+constexpr uintptr_t INTERF_MENU_PAUSE_RET = 0x28F61;
 
 void __fastcall Detour_CtrltimerSetPaused(void* ct, uint8_t paused) {
     if (coop::LockstepManager::instance().is_lockstep_active() && !tl_in_lockstep_tick) {
         // In co-op the menu only opens: one player's menu must not stop the battle for both. The pause key still works.
         if (g_adv_interf && reinterpret_cast<uintptr_t>(_ReturnAddress()) == g_adv_interf + INTERF_MENU_PAUSE_RET) return;
-        uint8_t cur = *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(ct) + 0x298);
+        uint8_t cur = *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(ct) + 0x2AC);
         if (cur != (paused ? 1 : 0)) {
             LOG_INFO("Local pause change (%u -> %u) forwarded to lockstep bridge", cur, paused);
             coop::LockstepManager::instance().request_pause_toggle();
@@ -1809,6 +1755,20 @@ void __fastcall Detour_CtrltimerSetSpeed(void* ct, float speed) {
     g_orig_set_speed(ct, speed);
 }
 
+// Both PCs answer the engine's own "where is the replay camera" with the same place: right next to every unit.
+using TrackCamera_t = uint8_t(__fastcall*)(void*, float*);
+TrackCamera_t g_orig_track_camera = nullptr;
+std::atomic<uint32_t> g_track_camera_calls{0};
+uint8_t __fastcall Detour_TrackCamera(void* ct, float* out) {
+    if (g_outer_lockstep_armed.load() && out) {
+        if (g_track_camera_calls.fetch_add(1) == 0) LOG_INFO("Engine asked for the replay camera: answering with the shared one");
+        out[0] = out[1] = out[2] = 0.0f;
+        out[3] = 1.0e6f; // distances are divided by the zoom
+        return 1;
+    }
+    return g_orig_track_camera ? g_orig_track_camera(ct, out) : 0;
+}
+
 void ensure_ctrltimer_vt_hooked(void* ct) {
     if (!ct || g_ct_vt_hooked.load()) return;
     g_ctrltimer = ct;
@@ -1825,6 +1785,8 @@ void ensure_ctrltimer_vt_hooked(void* ct) {
     ok &= hook::swap_vtable_slot(ct, rva::CTRLTIMER_VT_SET_SPEED,
                                  reinterpret_cast<void*>(&Detour_CtrltimerSetSpeed),
                                  reinterpret_cast<void**>(&g_orig_set_speed));
+    ok &= hook::swap_vtable_slot(ct, rva::CTRLTIMER_VT_TRACK_CAMERA, reinterpret_cast<void*>(&Detour_TrackCamera),
+                                 reinterpret_cast<void**>(&g_orig_track_camera));
     if (ok) {
         g_ct_vt_hooked.store(true);
         LOG_INFO("Hooked i_ctrltimer vtable (+0x18/+0x28/+0x40/+0x48) on ct=%p", ct);
@@ -1887,10 +1849,11 @@ void __fastcall Detour_ThreadPoolInit(void* pool, uint32_t num_threads) {
             smoke_sync::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("adv_render.codelib")));
             shared_camera::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("basic_render.codelib")), reinterpret_cast<uintptr_t>(GetModuleHandleA("adv_render.codelib")),
                                    reinterpret_cast<uintptr_t>(h_physic));
-            aircraft_order::install(reinterpret_cast<uintptr_t>(h_physic));
+            if (!SELF_TEST_OFF("opts")) order_defaults::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("adv_game.codelib")));
             track_belt::install(reinterpret_cast<uintptr_t>(h_physic));
         }
-        approx_math::apply(); clean_memory::install(); ignore_saved_layout();
+        approx_math::apply();
+            clean_memory::install();
         LOG_INFO("ThreadPoolInit intercepted: requested=%u -> forcing 1 thread for Co-op determinism", num_threads);
         orig(pool, 1);
     } else {
@@ -1913,14 +1876,6 @@ void __fastcall Detour_SetBattleSeed(void* objman, uint32_t seed) {
             Sleep(10);
         }
         snap = ls.get_hud_snapshot();
-    }
-    // Only clamp live thread pool active count at objman+0x1798 when running Co-op (keep full threads in SP!)
-    if (snap.bridge_connected) {
-        uint32_t* pool_cnt = reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(objman) + 0x1798);
-        if (*pool_cnt > 1) {
-            LOG_INFO("Clamping i_objman ThreadPool active count %u -> 1 for Co-op determinism", *pool_cnt);
-            *pool_cnt = 1;
-        }
     }
     uint32_t synced = 0;
     if (!ls.is_host() && snap.bridge_connected) {
@@ -2236,17 +2191,17 @@ uint8_t __fastcall Detour_ReadTrackFrame(uint8_t* ts, void* timer) {
         g_active_slice.flags     = g_pending_turn.paused ? (g_pending_turn.tick_flags | 4u) : (g_pending_turn.tick_flags & ~4u);
 
         // Lock OUTER frame_dt & frame_ms identically for ALL subsystems (i_animch, i_ctrltimer, etc.)!
-        *reinterpret_cast<float*>(ts + 0x0C)    = g_active_slice.visual_dt;
-        *reinterpret_cast<uint32_t*>(ts + 0x10) = g_active_slice.phys_ms;
-        *reinterpret_cast<uint32_t*>(ts + 0x60) = 0; // skip file-replay mismatch log
-        *reinterpret_cast<uint8_t*>(ts + 0x64)  = 1; // has_frame = true
+        *reinterpret_cast<float*>(ts + 0x18)    = g_active_slice.visual_dt;
+        *reinterpret_cast<uint32_t*>(ts + 0x1C) = g_active_slice.phys_ms;
+        *reinterpret_cast<uint32_t*>(ts + 0x68) = 0; // skip file-replay mismatch log
+        *reinterpret_cast<uint8_t*>(ts + 0xBC)  = 1; // has_frame = true
 
         uintptr_t slice_vec[3] = {
             reinterpret_cast<uintptr_t>(&g_active_slice),
             reinterpret_cast<uintptr_t>(&g_active_slice + 1),
             reinterpret_cast<uintptr_t>(&g_active_slice + 1)
         };
-        memcpy(ts + 0x18, slice_vec, sizeof(slice_vec));
+        memcpy(ts + 0x20, slice_vec, sizeof(slice_vec));
         return 1;
     }
 
@@ -2255,12 +2210,23 @@ uint8_t __fastcall Detour_ReadTrackFrame(uint8_t* ts, void* timer) {
     tl_frame_had_turn   = false;
     smooth_units::on_frame(ls.is_lockstep_active(), false);
     begin_track_frame(false);
-    *reinterpret_cast<float*>(ts + 0x0C)    = 0.0f;
-    *reinterpret_cast<uint32_t*>(ts + 0x10) = 0;
-    *reinterpret_cast<uint32_t*>(ts + 0x60) = 0;
-    *reinterpret_cast<uint8_t*>(ts + 0x64)  = 1;
-    memcpy(ts + 0x18, empty_vec, sizeof(empty_vec));
+    *reinterpret_cast<float*>(ts + 0x18)    = 0.0f;
+    *reinterpret_cast<uint32_t*>(ts + 0x1C) = 0;
+    *reinterpret_cast<uint32_t*>(ts + 0x68) = 0;
+    *reinterpret_cast<uint8_t*>(ts + 0xBC)  = 1;
+    memcpy(ts + 0x20, empty_vec, sizeof(empty_vec));
     return 1;
+}
+
+// The engine opens stab_track_*.stab here on the first tick. A co-op battle runs under the same deterministic rules
+// (the game is started with track_rec=1), but its frames come from the bridge, so no file is read or written.
+using TrackStart_t = uint8_t(__fastcall*)(uint8_t* ts, void* timer, const char* path, uint32_t battle, uint32_t build);
+uint8_t __fastcall Detour_TrackStart(uint8_t* ts, void* timer, const char* path, uint32_t battle, uint32_t build) {
+    if (g_outer_lockstep_armed.load()) {
+        LOG_INFO("Deterministic mode: co-op supplies the frames, no track file (battle %08X, build %u, mode %u)", battle, build, *reinterpret_cast<uint32_t*>(ts));
+        return 1;
+    }
+    return reinterpret_cast<TrackStart_t>(g_hk_track_start.trampoline)(ts, timer, path, battle, build);
 }
 
 void arm_outer_lockstep_if_ready() {
@@ -2270,13 +2236,16 @@ void arm_outer_lockstep_if_ready() {
         auto get_ts = reinterpret_cast<GetTrackState_t>(g_base_main + rva::MAIN_GET_TRACK_STATE);
         uint8_t* ts = get_ts();
         uintptr_t empty_vec[3] = {0, 0, 0};
-        memcpy(ts + 0x18, empty_vec, sizeof(empty_vec));
+        memcpy(ts + 0x20, empty_vec, sizeof(empty_vec));
         *reinterpret_cast<uint32_t*>(ts + 0x00) = 2; // DT3 replay frame pump -> calls Detour_ReadTrackFrame!
         *reinterpret_cast<uint8_t*>(ts + 0x04)  = 1; // active = true
-        *reinterpret_cast<uint32_t*>(ts + 0x60) = 0;
-        *reinterpret_cast<uint8_t*>(ts + 0x64)  = 1;
+        *reinterpret_cast<uint32_t*>(ts + 0x68) = 0;
+        *reinterpret_cast<uint8_t*>(ts + 0xBC)  = 1;
         g_outer_lockstep_armed.store(true);
-        LOG_INFO("Armed outer DT3 frame pump (base_main!0x1ABF0) before Frame 0 for 100%% deterministic sim!");
+        LOG_INFO("Armed the outer frame pump before frame 0: co-op supplies every frame");
+        const char* cl = GetCommandLineA();
+        if (!cl || !strstr(cl, "track_rec="))
+            LOG_ERROR("Battle was started without track_rec=1: the engine's deterministic mode is off and this battle will desync");
     }
 }
 
@@ -2335,12 +2304,13 @@ void disarm_outer_lockstep_for_sp() {
         auto get_ts = reinterpret_cast<GetTrackState_t>(g_base_main + rva::MAIN_GET_TRACK_STATE);
         uint8_t* ts = get_ts();
         uintptr_t empty_vec[3] = {0, 0, 0};
-        memcpy(ts + 0x18, empty_vec, sizeof(empty_vec));
+        memcpy(ts + 0x20, empty_vec, sizeof(empty_vec));
         *reinterpret_cast<uint32_t*>(ts + 0x00) = 0;
         *reinterpret_cast<uint8_t*>(ts + 0x04)  = 0;
         LOG_INFO("Disarmed outer DT3 lockstep frame pump -> returned cleanly to Single-Player");
     }
 }
+
 
 void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
     auto orig = reinterpret_cast<CtrltimerTick_t>(g_hk_ctrltimer_tick.trampoline);
@@ -2371,7 +2341,7 @@ void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
     }
 
     // Outer DT3 lockstep frame pump is armed!
-    uint8_t* ct_track_enabled = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(ct) + 0x2A9);
+    uint8_t* ct_track_enabled = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(ct) + 0x2B9);
     uint8_t saved_ct_flag = *ct_track_enabled;
     *ct_track_enabled = 1;
 
@@ -2390,7 +2360,7 @@ void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
     engage_path_lockstep_barrier();
 
     // 1. Apply committed pause & speed state identically on both peers
-    uint8_t* paused_ptr = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(ct) + 0x298);
+    uint8_t* paused_ptr = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(ct) + 0x2AC);
     *paused_ptr = g_pending_turn.paused ? 1 : 0;
     if (g_orig_set_speed && g_pending_turn.speed_x100 > 0) {
         g_orig_set_speed(ct, static_cast<float>(g_pending_turn.speed_x100) / 100.0f);
@@ -2445,6 +2415,8 @@ void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
     fp_stage[1] = diag_capture::fp_mode();
     diag_capture::mark_stage(objman, 1);
 
+
+    SELF_TEST(before_step(objman, g_pending_turn.turn_id));
     // 3. Step the exact TickSlice already placed in TrackState by Detour_ReadTrackFrame!
     tl_got_dt1_hash = false;
     tl_coop_plugin_ms = (!g_pending_turn.paused && g_active_slice.phys_ms > 0) ? g_active_slice.phys_ms : 0u;
@@ -2505,7 +2477,7 @@ void __fastcall Detour_CtrltimerTick(void* ct, float real_dt, uint32_t arg3) {
     auto get_ts = reinterpret_cast<GetTrackState_t>(g_base_main + rva::MAIN_GET_TRACK_STATE);
     uint8_t* ts = get_ts();
     uintptr_t empty_vec[3] = {0, 0, 0};
-    memcpy(ts + 0x18, empty_vec, sizeof(empty_vec));
+    memcpy(ts + 0x20, empty_vec, sizeof(empty_vec));
     *ct_track_enabled = saved_ct_flag;
 
     tl_in_lockstep_tick = false;
@@ -2860,6 +2832,7 @@ static bool host_may_start_battle(bool triggered) {
 }
 
 void __fastcall Detour_InterfUpdate(void* intereff, float dt) {
+    SELF_TEST(give_orders(intereff, &Detour_IssueOrder, g_battle_phase_started.load()));
     if (!g_basic_sound_hooked.load()) {
         ensure_late_module_hooks();
     }
@@ -3020,6 +2993,7 @@ BOOL WINAPI Detour_ShellCreateProcessA(
         // The battle inherits this and waits for the bridge pipe while it loads; without it, the pipe often connected
         // a few ms after ThreadPoolInit and the battle ran without any sync fixes (see Detour_ThreadPoolInit).
         SetEnvironmentVariableA(COOP_LAUNCH_ENV, snap.bridge_connected ? "1" : nullptr);
+        if (snap.bridge_connected && lpCommandLine) cmd = launch_args::with_deterministic_mode(cmd);
         if (snap.bridge_connected && snap.peer_connected && snap.is_host) {
             if (!ls.is_prebattle_cleared()) {
                 {
@@ -3043,7 +3017,8 @@ BOOL WINAPI Detour_ShellCreateProcessA(
         }
     }
 
-    const BOOL launched = g_orig_CreateProcessA(lpApplicationName, lpCommandLine, lpProcessAttributes, lpThreadAttributes,
+    std::vector<char> cmd_buf(cmd.c_str(), cmd.c_str() + cmd.size() + 1); // CreateProcess may write to it
+    const BOOL launched = g_orig_CreateProcessA(lpApplicationName, lpCommandLine ? cmd_buf.data() : nullptr, lpProcessAttributes, lpThreadAttributes,
                                                 bInheritHandles, dwCreationFlags, lpEnvironment, lpCurrentDirectory,
                                                 lpStartupInfo, lpProcessInformation);
     // Battle over, menu starting: the bridge pipe takes one client, and this process can need a long time to close
@@ -3187,9 +3162,10 @@ bool install_all_hooks(bool& out_is_tacgame) {
             smoke_sync::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("adv_render.codelib")));
             shared_camera::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("basic_render.codelib")), reinterpret_cast<uintptr_t>(GetModuleHandleA("adv_render.codelib")),
                                    reinterpret_cast<uintptr_t>(h_physic));
-            aircraft_order::install(reinterpret_cast<uintptr_t>(h_physic));
+            if (!SELF_TEST_OFF("opts")) order_defaults::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("adv_game.codelib")));
             track_belt::install(reinterpret_cast<uintptr_t>(h_physic));
-            approx_math::apply(); clean_memory::install(); ignore_saved_layout();
+            approx_math::apply();
+            clean_memory::install();
         }
         hook_iat_entry(h_physic, "KERNEL32.dll", "GetTickCount",
                        reinterpret_cast<void*>(&Detour_AdvPhysicGetTickCount),
@@ -3204,7 +3180,7 @@ bool install_all_hooks(bool& out_is_tacgame) {
         ok &= hook::install_inline(
             g_hk_human_voice_tick,
             reinterpret_cast<void*>(g_adv_physic + rva::PHYSIC_HUMAN_VOICE_TICK),
-            reinterpret_cast<void*>(&Detour_HumanVoiceTick), 18);
+            reinterpret_cast<void*>(&Detour_HumanVoiceTick), 16);
         ok &= hook::install_inline(
             g_hk_vehicle_wheel_fx,
             reinterpret_cast<void*>(g_adv_physic + rva::PHYSIC_VEHICLE_WHEEL_FX),
@@ -3212,7 +3188,7 @@ bool install_all_hooks(bool& out_is_tacgame) {
         ok &= hook::install_inline(
             g_hk_wheel_dust,
             reinterpret_cast<void*>(g_adv_physic + rva::PHYSIC_WHEEL_DUST),
-            reinterpret_cast<void*>(&Detour_WheelDust), 19);
+            reinterpret_cast<void*>(&Detour_WheelDust), 21);
         ok &= hook::install_inline(
             g_hk_human_sway_tick,
             reinterpret_cast<void*>(g_adv_physic + rva::PHYSIC_HUMAN_SWAY_TICK),
@@ -3289,7 +3265,7 @@ bool install_all_hooks(bool& out_is_tacgame) {
         ok &= hook::install_inline(
             g_hk_pileff_tick,
             reinterpret_cast<void*>(g_adv_game + rva::GAME_PILEFF_TICK),
-            reinterpret_cast<void*>(&Detour_PileffTick), 17);
+            reinterpret_cast<void*>(&Detour_PileffTick), 16);
         ok &= hook::install_inline(
             g_hk_animch_update,
             reinterpret_cast<void*>(g_adv_game + rva::GAME_ANIMCH_UPDATE),
@@ -3298,18 +3274,22 @@ bool install_all_hooks(bool& out_is_tacgame) {
             g_hk_squad_voice_tick,
             reinterpret_cast<void*>(g_adv_game + rva::GAME_SQUAD_VOICE_TICK),
             reinterpret_cast<void*>(&Detour_SquadVoiceTick), 15);
-        smooth_units::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("basic_render.codelib")),
+        if (!SELF_TEST_OFF("smooth")) smooth_units::install(reinterpret_cast<uintptr_t>(GetModuleHandleA("basic_render.codelib")),
                               reinterpret_cast<uintptr_t>(GetModuleHandleA("adv_render.codelib")), g_adv_game, g_basic_game);
     }
     if (h_main && out_is_tacgame) {
         ok &= hook::install_inline(
             g_hk_ctrltimer_tick,
             reinterpret_cast<void*>(g_base_main + rva::MAIN_CTRLTIMER_TICK),
-            reinterpret_cast<void*>(&Detour_CtrltimerTick), 14);
+            reinterpret_cast<void*>(&Detour_CtrltimerTick), 16);
         ok &= hook::install_inline(
             g_hk_read_track_frame,
             reinterpret_cast<void*>(g_base_main + rva::MAIN_READ_TRACK_FRAME),
-            reinterpret_cast<void*>(&Detour_ReadTrackFrame), 16);
+            reinterpret_cast<void*>(&Detour_ReadTrackFrame), 19);
+        ok &= hook::install_inline(
+            g_hk_track_start,
+            reinterpret_cast<void*>(g_base_main + rva::MAIN_TRACK_START),
+            reinterpret_cast<void*>(&Detour_TrackStart), 15);
     }
     if (h_interf) {
         // NOTE: Keep adv_interf wall-clock QPC untouched so UI/hover/tooltip/menu timers never freeze on pause or WAN sync!
@@ -3361,15 +3341,14 @@ void remove_all_hooks() {
         auto get_ts = reinterpret_cast<GetTrackState_t>(g_base_main + rva::MAIN_GET_TRACK_STATE);
         uint8_t* ts = get_ts();
         uintptr_t empty_vec[3] = {0, 0, 0};
-        memcpy(ts + 0x18, empty_vec, sizeof(empty_vec));
+        memcpy(ts + 0x20, empty_vec, sizeof(empty_vec));
         *reinterpret_cast<uint32_t*>(ts + 0x00) = 0;
         *reinterpret_cast<uint8_t*>(ts + 0x04)  = 0;
     }
     remove_physic_ptrhash_patches();
-    restore_saved_layout();
     tree_order::remove();
     smoke_sync::remove();
-    aircraft_order::remove();
+    order_defaults::remove();
     track_belt::remove();
     shared_camera::remove();
     clean_memory::remove();
@@ -3401,6 +3380,7 @@ void remove_all_hooks() {
     hook::remove_inline(g_hk_issue_bg_order);
     hook::remove_inline(g_hk_issue_order);
     hook::remove_inline(g_hk_read_track_frame);
+    hook::remove_inline(g_hk_track_start);
     hook::remove_inline(g_hk_ctrltimer_tick);
     hook::remove_inline(g_hk_set_seed);
     hook::remove_inline(g_hk_threadpool_init);

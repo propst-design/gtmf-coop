@@ -18,7 +18,7 @@ struct Node { // the engine's registry of battle generators, a std::map (i_objma
     uint32_t    code;
 };
 
-constexpr uint32_t MAX_GEN = 4096;
+constexpr uint32_t MAX_GEN = 16384;
 struct Saved { uint32_t* at; uint32_t s[4]; };
 Saved    g_saved[MAX_GEN]; // main thread only
 uint32_t g_count = 0;
@@ -46,7 +46,11 @@ bool save(void* objman) {
         g_count = 0;
         for (Node* n = first(objman); n && !n->is_nil; n = next(n)) {
             if (!n->state4) continue;
-            if (g_count == MAX_GEN) return false;
+            if (g_count == MAX_GEN) {
+                static bool told = false;
+                if (!told) { told = true; LOG_ERROR("More than %u random generators: local input can now change the battle", MAX_GEN); }
+                return false;
+            }
             Saved& e = g_saved[g_count++];
             e.at = n->state4;
             memcpy(e.s, n->state4, 16);

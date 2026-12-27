@@ -7,6 +7,7 @@
 #include "../common/protocol.h"
 #include "../common/azcf_opts.h"
 #include "../common/mod_content.h"
+#include "../common/launch_args.h"
 #include "../common/log.h"
 
 #include <cstdio>
@@ -621,11 +622,11 @@ public:
             STARTUPINFOA si{};
             si.cb = sizeof(si);
             PROCESS_INFORMATION pi{};
-            char cmd[] = "\"starter_x64.exe\" root\\programs\\tacgame.progpack";
+            std::string cmd = gtmf::launch_args::with_deterministic_mode("\"starter_x64.exe\" root\\programs\\tacgame.progpack");
             printf("[HANDOFF] Launching %s tactical battle: %s (slot=%d)\n",
-                   is_host ? "Host" : "Client", cmd, my_slot);
+                   is_host ? "Host" : "Client", cmd.c_str(), my_slot);
             LOG_INFO("%s bridge launching tacgame (slot=%d)", is_host ? "Host" : "Client", my_slot);
-            if (CreateProcessA(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+            if (CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
                 CloseHandle(pi.hThread);
                 CloseHandle(pi.hProcess);
             } else {
@@ -820,6 +821,7 @@ public:
             pipe_outbox.push_back(std::move(m));
         } else if ((turn_id % 20) == 0 && lh != 0) {
             printf("[SYNC OK] Turn %u DT1=0x%08X (RTT=%ums)\n", turn_id, lh, rtt_ms.load());
+            if ((turn_id % 100) == 0) LOG_INFO("Both PCs match at turn %u (0x%08X)", turn_id, lh);
         }
         local_hashes.erase(it_l);
         remote_hashes.erase(it_r);

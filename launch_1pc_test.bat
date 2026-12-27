@@ -48,12 +48,12 @@ set SteamAppId=312980
 echo Launching Host Tactical Battle (left window)...
 set GTMF_COOP_SLOT=0
 set GTMF_COOP_WINPOS=left
-start "" starter_x64.exe root\programs\tacgame.progpack
+start "" starter_x64.exe root\programs\tacgame.progpack,data\common\shared\config\tacgame_image.cfgpack,track_rec=1
 timeout /t 2 /nobreak >nul
 echo Launching Client Tactical Battle (right window)...
 set GTMF_COOP_SLOT=1
 set GTMF_COOP_WINPOS=right
-start "" starter_x64.exe root\programs\tacgame.progpack
+start "" starter_x64.exe root\programs\tacgame.progpack,data\common\shared\config\tacgame_image.cfgpack,track_rec=1
 goto :done
 
 :mode3
@@ -67,11 +67,11 @@ set SteamAppId=312980
 set GTMF_COOP_WINPOS=
 echo Launching Host Tactical Battle (fullscreen)...
 set GTMF_COOP_SLOT=0
-start "" starter_x64.exe root\programs\tacgame.progpack
+start "" starter_x64.exe root\programs\tacgame.progpack,data\common\shared\config\tacgame_image.cfgpack,track_rec=1
 timeout /t 2 /nobreak >nul
 echo Launching Client Tactical Battle (fullscreen)...
 set GTMF_COOP_SLOT=1
-start "" starter_x64.exe root\programs\tacgame.progpack
+start "" starter_x64.exe root\programs\tacgame.progpack,data\common\shared\config\tacgame_image.cfgpack,track_rec=1
 goto :done
 
 :done

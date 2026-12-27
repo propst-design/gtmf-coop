@@ -15,16 +15,16 @@
 namespace gtmf::smooth_units {
 namespace {
 
-// 6.02 RVAs / byte offsets
-constexpr uint32_t GOBJ_VTABLE = 0xEADB8, GOBJ_VT_NODE = 0x100, GOBJ_VT_BONES = 0x108, GOBJ_VT_WORLD = 0xF8;
-constexpr uint32_t GOBJ_NODE_FN = 0x191C0, GOBJ_BONES_FN = 0x192A0, GOBJ_WORLD_FN = 0x14F10;
-constexpr uint32_t PILEFF_VTABLE = 0x1F7308, PILEFF_VT_SUBMIT = 0x38, PILEFF_SUBMIT_FN = 0xFDF90;
-constexpr uint32_t TRACER_VTABLE = 0x1F7678, TRACER_VT_REMOVE = 0x20, TRACER_REMOVE_FN = 0x101FA0, TRACER_DRAW_FN = 0x100CD0;
-constexpr uint32_t CAM_FOLLOW_FN = 0xEB010;                       // basic_game: a followed unit hands the camera its matrix
+// RVAs / byte offsets, build of Dec 27 2026
+constexpr uint32_t GOBJ_VTABLE = 0xEBDD8, GOBJ_VT_NODE = 0x100, GOBJ_VT_BONES = 0x108, GOBJ_VT_WORLD = 0xF8;
+constexpr uint32_t GOBJ_NODE_FN = 0x19400, GOBJ_BONES_FN = 0x194E0, GOBJ_WORLD_FN = 0x15150;
+constexpr uint32_t PILEFF_VTABLE = 0x200710, PILEFF_VT_SUBMIT = 0x38, PILEFF_SUBMIT_FN = 0x100480;
+constexpr uint32_t TRACER_VTABLE = 0x200A88, TRACER_VT_REMOVE = 0x20, TRACER_REMOVE_FN = 0x104770, TRACER_DRAW_FN = 0x1034A0;
+constexpr uint32_t CAM_FOLLOW_FN = 0xECA20;                       // basic_game: a followed unit hands the camera its matrix
 constexpr size_t CAM_TARGET = 0x260, CAM_EYE = 0x2E0, CAM_ATTACHED = 0x408, CAM_POS_ONLY = 0x430;
-constexpr uint32_t SCENE_LO = 0x42000, SCENE_HI = 0x47400;        // i_scenecplx code in adv_render
-constexpr uint32_t SKIN_RET_DRAW = 0x447AD, SKIN_RET_DRAW2 = 0x4534E; // skinned meshes (crew, soldiers) read raw bone poses here
-constexpr uint32_t CPLX_VTABLE = 0xBF530, CPLX_VT_PLACE = 0x38, CPLX_PLACE_FN = 0x43250;
+constexpr uint32_t SCENE_LO = 0x42C40, SCENE_HI = 0x48040;        // i_scenecplx code in adv_render
+constexpr uint32_t SKIN_RET_DRAW = 0x453ED, SKIN_RET_DRAW2 = 0x45F8E; // skinned meshes (crew, soldiers) read raw bone poses here
+constexpr uint32_t CPLX_VTABLE = 0xC0580, CPLX_VT_PLACE = 0x38, CPLX_PLACE_FN = 0x43E90;
 constexpr size_t CPLX_RECORDS = 0x198, RECORD_STRIDE = 0x120;
 constexpr size_t OFF_WORLD = 0x168, OFF_WORLD_CAP = 0x178, OFF_GROUPS = 0x240;
 constexpr size_t NODE_STRIDE = 0x140, NODE_LODS = 0x24, NODE_WORLD = 0x38, NODE_LOCAL = 0x54, LOD_STRIDE = 0x40;
@@ -203,8 +203,8 @@ bool smooth_node(const uint8_t* gobj, const uint8_t* node, uint32_t lod, void* o
     return true;
 }
 
-// Markings and shell holes ("marks") are not drawn by the renderer itself: adv_game+0xF5700 asks for the node each one sits on.
-constexpr uintptr_t MARKS_RET = 0xF585C;
+// Markings and shell holes ("marks") are not drawn by the renderer itself: adv_game+0xF7B60 asks for the node each one sits on.
+constexpr uintptr_t MARKS_RET = 0xF7CBC;
 uintptr_t g_marks_ret = 0;
 
 bool from_scene(void* ret) {
@@ -654,6 +654,8 @@ void install(uintptr_t basic_render, uintptr_t adv_render, uintptr_t adv_game, u
     static const uint8_t kFollow[15] = {0x48,0x89,0x5C,0x24,0x08, 0x48,0x89,0x74,0x24,0x10, 0x57, 0x48,0x83,0xEC,0x30};
     // mov rax,rsp / push rbp / push rbx / lea rbp,[rax-98h] / sub rsp,188h
     static const uint8_t kTracers[19] = {0x48,0x8B,0xC4, 0x55, 0x53, 0x48,0x8D,0xA8,0x68,0xFF,0xFF,0xFF, 0x48,0x81,0xEC,0x88,0x01,0x00,0x00};
+    // test r8,r8 / je: "no links". Without this a table base that is one entry off lets a neighbouring getter pass.
+    static const uint8_t kSubmit[5] = {0x4D,0x85,0xC0, 0x0F,0x84};
     auto* tv = reinterpret_cast<uintptr_t*>(adv_game + TRACER_VTABLE);
     auto* sv = reinterpret_cast<uintptr_t*>(adv_render + CPLX_VTABLE);
     if (memcmp(reinterpret_cast<void*>(adv_game + TRACER_DRAW_FN), kTracers, sizeof(kTracers)) != 0 ||
@@ -662,7 +664,8 @@ void install(uintptr_t basic_render, uintptr_t adv_render, uintptr_t adv_game, u
         gv[GOBJ_VT_NODE / 8] != basic_render + GOBJ_NODE_FN || gv[GOBJ_VT_BONES / 8] != basic_render + GOBJ_BONES_FN ||
         gv[GOBJ_VT_WORLD / 8] != basic_render + GOBJ_WORLD_FN ||
         sv[CPLX_VT_PLACE / 8] != adv_render + CPLX_PLACE_FN ||
-        pv[PILEFF_VT_SUBMIT / 8] != adv_game + PILEFF_SUBMIT_FN) {
+        pv[PILEFF_VT_SUBMIT / 8] != adv_game + PILEFF_SUBMIT_FN ||
+        memcmp(reinterpret_cast<void*>(adv_game + PILEFF_SUBMIT_FN), kSubmit, sizeof(kSubmit)) != 0) {
         LOG_WARN("Unit smoothing disabled: unknown game build or a function already hooked by another mod");
         return;
     }

@@ -1,6 +1,7 @@
 #include "smoke_sync.h"
 #include "engine_hooks.h"
 #include "lockstep.h"
+#include "self_test.h"
 #include "../common/hook.h"
 #include "../common/log.h"
 #include <windows.h>
@@ -9,10 +10,10 @@
 namespace gtmf::smoke_sync {
 namespace {
 
-constexpr uintptr_t RVA_SPAWN  = 0x4B7F0; // i_partsys: create N particles for one emitter
-constexpr uintptr_t RVA_UPDATE = 0x33C20; // i_partsys: once per simulation step
+constexpr uintptr_t RVA_SPAWN  = 0x4C430; // i_partsys: create N particles for one emitter
+constexpr uintptr_t RVA_UPDATE = 0x340C0; // i_partsys: once per simulation step
 constexpr uint32_t  OFF_RANDOM = 0x290;   // the random stream all particles share
-constexpr uint32_t  OFF_KINDS = 0x2C8, OFF_KIND_COUNT = 0x2D4, KIND_STRIDE = 0x210;
+constexpr uint32_t  OFF_KINDS = 0x308, OFF_KIND_COUNT = 0x314, KIND_STRIDE = 0x210;
 constexpr uint32_t  KIND_FOURCC = 0xC0, KIND_CAMERA_LIMIT = 0x1B0;
 constexpr uint32_t  EFFECT_FOURCC = 0x08;
 constexpr uint32_t  EMITTER_POS = 0x30, EMITTER_AGE = 0x84;
@@ -64,6 +65,7 @@ void drop_camera_limit(uint8_t* parts) {
         uint8_t* k = *reinterpret_cast<uint8_t**>(parts + OFF_KINDS);
         const uint32_t n = *reinterpret_cast<uint32_t*>(parts + OFF_KIND_COUNT);
         if (!k || n > 4096) return;
+        SELF_TEST(show_smoke_kinds(k, n, KIND_STRIDE, KIND_FOURCC, KIND_CAMERA_LIMIT));
         for (uint32_t i = 0; i < n; ++i, k += KIND_STRIDE) {
             const uint32_t type = *reinterpret_cast<uint32_t*>(k + KIND_FOURCC);
             float& limit = *reinterpret_cast<float*>(k + KIND_CAMERA_LIMIT);
