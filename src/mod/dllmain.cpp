@@ -1,3 +1,4 @@
+#include "../common/game_build.h"
 #include "../common/log.h"
 #include "engine_hooks.h"
 #include "lockstep.h"
@@ -39,6 +40,14 @@ void bootstrap_worker() {
         Sleep(5);
     }
     if (!g_running.load()) return;
+
+    // Fixed RVAs: patching any other build overwrites unrelated code and crashes the game.
+    if (const auto gb = gtmf::game_build::check_loaded(); !gb.ok) {
+        LOG_ERROR("GTMF Co-op DISABLED: this game build is not supported (%s stamp %08X, need %s). "
+                  "No hooks installed; the game runs without this mod.",
+                  gb.module, gb.found, gtmf::game_build::kSupportedBuild);
+        return;
+    }
 
     bool is_tacgame = (GetModuleHandleA("adv_interf.codelib") != nullptr);
     // Start IPC client immediately (retries every 25ms in background)
