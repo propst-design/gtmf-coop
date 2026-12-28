@@ -13,7 +13,7 @@ Zero vanilla game files are permanently modified. Single-Player works completely
 
 ## Install (Ready-to-Play Release)
 
-1. Download **`gtmf-coop-v0.5.0.zip`** from the [Releases](../../releases) page.
+1. Download **`gtmf-coop-v0.6.0.zip`** from the [Releases](../../releases) page.
 2. Extract its contents directly into your **`Graviteam Tactics Mius-Front`** game folder (the folder containing `starter_x64.exe`).
 3. Click **Play** in Steam as normal!
 
@@ -65,14 +65,14 @@ Both players share command of the same side vs. AI, have completely independent 
 
 ## Known Issues
 
-*Last updated for v0.6.0 (Dec 27 2026 game version; not released yet).*
+*Last updated for v0.6.0 beta (Dec 27 2026 game version).*
 
 **Current limits**
 - **Two-PC testing is thin, but it does work.** On v0.4.7, two players on separate PCs played for about 10 minutes in sync before a desync, which was traced to a bug in how orders were shared and fixed in v0.4.8. v0.4.8 itself has only been tested with two copies of the game on one PC so far.
 - **Long battles, heavy losses and aircraft** have had little testing.
 - **A desynced battle cannot recover.** Save the desync reports, then start a new battle.
 - **Avoid pausing if you can.** In another two-PC battle on v0.4.7, the game desynced at the moment it was unpaused, after about 6 minutes of fighting. v0.4.8 fixes the likely cause, but that is not proven.
-- **v0.6.0 has only been tested with two copies of the game on one PC.** It now runs battles in the deterministic mode the game gained on Dec 27 2026, and fixes a game bug that let orders without options (speed, formation) behave differently on the two PCs.
+- **v0.6.0 is a beta, tested only with two copies of the game on one PC.** Aircraft, playing a battle to its end and saving campaign results have not been tested, so back up your campaign saves first. It now runs battles in the deterministic mode the game gained on Dec 27 2026, and fixes a game bug that let orders without options (speed, formation) behave differently on the two PCs.
 
 **Common mistakes**
 - **Different versions:** both players need the same co-op version. v0.6.0 cannot connect to older ones.
